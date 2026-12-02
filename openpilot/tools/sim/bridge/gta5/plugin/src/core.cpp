@@ -1831,14 +1831,19 @@ struct PlanLine {
 constexpr double PLAN_STALE = 0.6;
 
 // the plan forwards drawn from the middle of the vehicle where it is this frame: laid from where it was when the driver
-// last sent it, from a point that on a long vehicle, or as the vehicle moved on since, lay off its middle or behind it
+// last sent it, from a point that on a long vehicle, or as the vehicle moved on since, lay off its middle or behind it.
+// The middle sits as far below the first point on as the vehicle's pitch puts it: level with that point's ground, the
+// strip ran up through the cabin on a steep climb
 std::vector<P3> PinnedPlan(const std::vector<P3> &pts) {
   float h = g_m.heading * static_cast<float>(DEG), fx = -std::sin(h), fy = std::cos(h);
   P3 mid{g_m.pos.x + fx * g_veh.midY, g_m.pos.y + fy * g_veh.midY, pts[0].z};
   std::vector<P3> out{mid};
   for (const P3 &p : pts)
     if ((p.x - mid.x) * fx + (p.y - mid.y) * fy > 0.5f) out.push_back(p);
-  return out.size() >= 2 ? out : pts;
+  if (out.size() < 2) return pts;
+  const P3 &a = out[1];
+  out[0].z = a.z - ((a.x - mid.x) * fx + (a.y - mid.y) * fy) * std::tan(std::clamp(g_m.grade, -1.2f, 1.2f));
+  return out;
 }
 std::atomic<int> g_debugPresses{0};
 
