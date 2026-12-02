@@ -132,6 +132,9 @@ inline void SET_VEHICLE_INDICATOR_LIGHTS(Vehicle v, int turnSignal, BOOL on) { I
 inline void SET_VEHICLE_STEER_BIAS(Vehicle v, float bias) { Invoke(0x42A8EC77D5150CBE, v, bias); }
 inline void SET_VEHICLE_FIXED(Vehicle v) { Invoke(0x115722B1B9C14C1C, v); }
 inline void SET_ENTITY_INVINCIBLE(Entity e, BOOL on) { Invoke(0x3882114BDE571AD4, e, on); }
+inline void SET_ENTITY_PROOFS(Entity e, BOOL bullet, BOOL fire, BOOL explosion, BOOL collision, BOOL melee, BOOL steam, BOOL p7, BOOL drown) {
+  Invoke(0xFAEE099C6F890BB8, e, bullet, fire, explosion, collision, melee, steam, p7, drown);
+}
 inline void SET_VEHICLE_CAN_BE_VISIBLY_DAMAGED(Vehicle v, BOOL on) { Invoke(0x4C7028F78FFD3681, v, on); }
 inline void SET_VEHICLE_CAN_BREAK(Vehicle v, BOOL on) { Invoke(0xC5F0A8EBD3F361CE, v, on); }
 inline void SET_VEHICLE_TYRES_CAN_BURST(Vehicle v, BOOL on) { Invoke(0xEB9DC3C7D8596C46, v, on); }

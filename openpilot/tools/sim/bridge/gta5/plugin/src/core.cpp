@@ -5533,15 +5533,25 @@ extern "C" __declspec(dllexport) void CoreTick() {
     Log(std::string("park: player ") + (IS_PED_DEAD_OR_DYING(ped, TRUE) ? "dead" : "out of the car") + ", health " +
         std::to_string(GET_ENTITY_HEALTH(ped)) + ", car " + (g_veh.handle && DOES_ENTITY_EXIST(g_veh.handle) ? "exists" : "gone"));
   parkLost = lost;
+  static bool wasDead = false;
+  bool dead = IS_PED_DEAD_OR_DYING(ped, TRUE);
+  if (dead && !wasDead) Log("player dead at " + Num(g_m.pos.x) + "," + Num(g_m.pos.y) + "," + Num(g_m.pos.z) + (g_safe ? ", safe on" : ""));
+  wasDead = dead;
   // safe mode (the map driver testing on its own): no wanted level, as a police chase after a scrape with traffic
-  // would end the test. Otherwise the game's own, given back when safe mode goes off
+  // would end the test. Otherwise the game's own, given back when safe mode goes off. The player's invincibility is
+  // held every frame with bullet and blast proofs: set once by the safe command, a prison tower's sniper still killed it
   static bool capped = false;
   bool cap = connected && g_safe;
   if (cap) {
     SET_MAX_WANTED_LEVEL(0);
     CLEAR_PLAYER_WANTED_LEVEL(PLAYER_ID());
+    if (!g_free.on) {
+      SET_ENTITY_INVINCIBLE(ped, TRUE), SET_PLAYER_INVINCIBLE(PLAYER_ID(), TRUE);
+      SET_ENTITY_PROOFS(ped, TRUE, TRUE, TRUE, FALSE, TRUE, TRUE, FALSE, TRUE);
+    }
   } else if (capped) {
     SET_MAX_WANTED_LEVEL(5);
+    SET_ENTITY_PROOFS(ped, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE);
   }
   capped = cap;
   // up arrow, the default speed key, otherwise takes out the phone
