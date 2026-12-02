@@ -2032,12 +2032,12 @@ bool GroundCached(const P3 &p, double now, float &z) {
 }
 
 // Whether a point of a kind goes onto the ground found under it: within PROBE_MAX_DZ of its height, else it's some
-// other surface. The route may also drop down to ROUTE_MAX_DROP: where its heights miss a dip it would float.
+// other surface. The route and the plan may also drop down to ROUTE_MAX_DROP: where their heights miss a dip they would float.
 constexpr float ROUTE_MAX_DROP = 8.0f;
 bool OnGround(char kind, float z, float ground) {
   if (!std::isfinite(ground)) return false;
   if (std::fabs(ground - z) < PROBE_MAX_DZ) return true;
-  return (kind == 'r' || kind == 'b' || kind == 'n') && ground < z && z - ground < ROUTE_MAX_DROP;
+  return std::strchr("rbnVv", kind) && ground < z && z - ground < ROUTE_MAX_DROP;
 }
 
 // Puts a new message's points on the ground they had before (the bridge sends the same points again every 0.1 s), so
