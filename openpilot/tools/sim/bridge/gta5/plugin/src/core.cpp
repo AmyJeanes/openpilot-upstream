@@ -2859,9 +2859,11 @@ constexpr int OBST_FLAGS = 1 | 16, OBST_OPTIONS = 1 | 4;  // map and objects; gl
 constexpr int OBST_PIECES = 8;  // pieces of a part at most (the last stretched to the part's end)
 // m: a point's probed ground is kept while it stays within PATH_Z_STEP, plus PATH_Z_DRIFT for each metre between, of
 // the height the path's grade or the driver's own rise or fall carries on from the last point kept; m per m: the
-// steepest grade carried on (dirt climbs and descents reach 0.8); m between the ground probes past the plan's end
-constexpr float PATH_Z_STEP = 0.15f, PATH_Z_DRIFT = 0.06f, PATH_Z_GRADE = 1.0f, PATH_EXTEND_STEP = 2.0f;
+// steepest grade carried on, that of the steepest face SurfaceAt takes as turned up (tan(acos(OBST_FACE)): a rock step
+// on a dirt trail reaches 1.25); m between the ground probes past the plan's end
+constexpr float PATH_Z_STEP = 0.15f, PATH_Z_DRIFT = 0.06f, PATH_Z_GRADE = 1.33f, PATH_EXTEND_STEP = 2.0f;
 constexpr float PATH_Z_TURN = 0.25f;  // m per m: the most a point's grade may differ from the next one's, for a change of grade it carries on
+constexpr float PATH_Z_BEND = 0.6f;  // m per m: and the most on a climb where the driver's line bends that way there too
 // the surface probes under the path (SurfaceAt): m above and below the height guessed, at most this many new ones a
 // round (the rest wait for later rounds, the plan's own ground standing in), on a grid of this many m
 constexpr float SURFACE_ABOVE = 2.5f, SURFACE_BELOW = 4.0f, SURFACE_GRID = 0.25f;
@@ -2994,8 +2996,9 @@ static bool SurfaceAt(float x, float y, float guess, double now, int &budget, fl
 // straight past the end. The ground under it from the car's own (bottom: its model's, under its origin) on: the surface
 // under each point (SurfaceAt; until probed, the line's own ground, or the game's along the arc) while it keeps to the
 // grade the path ran at, or to the driver's own rise or fall, from the last point kept, or the next point carries its
-// change of grade on (PATH_Z_*), else the nearer of those carried on, so a probe that found a wall's top or a deck
-// under the road is not taken for the road
+// change of grade on (PATH_Z_*; on a climb a greater change where the driver's line bends alike), else the driver's
+// own rise or fall carried on (else the grade), so a probe that found a wall's top or a deck under the road is not
+// taken for the road
 static ObstPath SweepPath(const Vector3 &o, float bottom, float front, double now, int &onPlan) {
   ObstPath p;
   float h = g_m.heading * DEG, fx = -std::sin(h), fy = std::cos(h);
@@ -3098,7 +3101,12 @@ static ObstPath SweepPath(const Vector3 &o, float bottom, float front, double no
   // driver sent for it (NaN: none to go by). A point is kept when it stays near the height the path's grade or the
   // driver's rise carries on to it, or when it and the next point are the surface's and the next carries its change
   // of grade on (a climb steepening, a crest, a valley's floor), unlike a wall's top (the next point back down) or a
-  // dock's edge (level again); else the nearer of those heights stands in for it
+  // dock's edge (level again). On a climb a change of grade over PATH_Z_TURN (a trail's rock step: its foot, its top)
+  // is kept where the driver's line bends at least half way from the path's grade to the next point's there, from
+  // this point to the next (from the nose, whose height the driver does not send, over the stretch after): it does
+  // not up a bank or a ramp beside the road, nor down off a crate's top. Else the driver's rise or fall stands in for
+  // it, or the path's grade where the driver sent no heights (carried on past the top of a steep step, the grade lies
+  // well over the road)
   float keptZ = zc, keptS = 0, keptSent = NAN, grade = std::clamp(slope, -PATH_Z_GRADE, PATH_Z_GRADE);
   for (size_t i = 0; i < cs.size(); i++) {
     const Cand &c = cs[i];
@@ -3108,13 +3116,15 @@ static ObstPath SweepPath(const Vector3 &o, float bottom, float front, double no
     bool ok = std::fabs(z - byGrade) <= tol || std::fabs(z - bySent) <= tol;
     if (!ok && c.surface && i + 1 < cs.size() && cs[i + 1].surface) {
       float g2 = (cs[i + 1].z - z) / std::max(cs[i + 1].s - c.s, 0.5f);
-      ok = std::fabs(g1) <= PATH_Z_GRADE && std::fabs(g2 - g1) <= PATH_Z_TURN;
+      size_t j = std::isfinite(c.mz) || i + 2 >= cs.size() ? i : i + 1;
+      float sent = std::isfinite(cs[j].mz) && std::isfinite(cs[j + 1].mz) ? (cs[j + 1].mz - cs[j].mz) / std::max(cs[j + 1].s - cs[j].s, 0.5f) : NAN;
+      ok = std::fabs(g1) <= PATH_Z_GRADE && (std::fabs(g2 - g1) <= PATH_Z_TURN || (std::min(g1, g2) >= 0 && std::fabs(g2 - g1) <= PATH_Z_BEND && (g2 - g1) * (sent - (grade + g2) / 2) >= 0));
     }
     if (ok) {
       grade = std::clamp(g1, -PATH_Z_GRADE, PATH_Z_GRADE);
       keptZ = z, keptS = c.s, keptSent = c.mz;
     } else {
-      z = std::isfinite(bySent) && (!std::isfinite(z) || std::fabs(z - bySent) < std::fabs(z - byGrade)) ? bySent : byGrade;
+      z = std::isfinite(bySent) ? bySent : byGrade;
     }
     add(c.x, c.y, z);
   }
