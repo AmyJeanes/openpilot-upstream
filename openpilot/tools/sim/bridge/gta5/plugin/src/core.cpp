@@ -1376,9 +1376,13 @@ void ApplyControls(float dt, double now) {
   if (stopped && accel <= 0) {
     g_ctl.lonI = 0;  // holding at a stop can't decelerate further; integrating that would block pulling away
   } else {
-    // upward the integral may reach full throttle: at speed the game's drive falls well short of the flat throttle table
-    float was = g_ctl.lonI;
-    g_ctl.lonI = std::clamp(g_ctl.lonI + 2.0f * (accel - g_m.aMeas) * dt, -1.5f, 6.0f);
+    // upward the integral may reach full throttle: at speed the game's drive falls well short of the flat throttle table.
+    // Downward it may cancel the slope term too (up steep climbs the car drives harder than table plus slope term), but
+    // past -1.5 it falls only LON_SLOPE_FALL a second, so a wheel's kick does not starve the throttle after it.
+    constexpr float LON_FLOOR = -1.5f, LON_SLOPE_FALL = 1.0f;
+    float was = g_ctl.lonI, next = g_ctl.lonI + 2.0f * (accel - g_m.aMeas) * dt;
+    if (next < LON_FLOOR) next = std::max(next, std::min(was, LON_FLOOR) - LON_SLOPE_FALL * dt);
+    g_ctl.lonI = std::clamp(next, LON_FLOOR - std::max(9.81f * std::sin(g_ctl.gradeF), 0.0f), 6.0f);
     if (stopped) g_ctl.lonI = std::max(0.0f, g_ctl.lonI);
     // not wound up while the grip hold keeps the throttle back: let go, it took the throttle from a third to full in 0.5 s
     if (now < g_ctl.gripUntil) g_ctl.lonI = std::min(g_ctl.lonI, was);
