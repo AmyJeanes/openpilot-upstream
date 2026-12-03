@@ -1386,8 +1386,10 @@ void ApplyControls(float dt, double now) {
   if (g_user.gas) g_ctl.lonI = 0;
   // a real Model 3 delivers the requested acceleration on any grade (openpilot sends it open loop), so add what gravity
   // takes away; the coasting model and throttle table are flat-road ones. The body pitches over every bump of a rough
-  // track, and a nose thrown up for a moment asked for full throttle on a loose climb: the grade is taken through 0.4 s.
-  g_ctl.gradeF += (1.0f - std::exp(-dt / 0.4f)) * (g_m.grade - g_ctl.gradeF);
+  // track, and a nose thrown up for a moment asked for full throttle on a loose climb: the grade is taken through 0.4 s,
+  // and only followed down while a wheel is off the ground (a nose thrown up over a rock step launches the car otherwise).
+  float toward = g_m.allWheels ? g_m.grade : std::min(g_m.grade, g_ctl.gradeF);
+  g_ctl.gradeF += (1.0f - std::exp(-dt / 0.4f)) * (toward - g_ctl.gradeF);
   float grade = 9.81f * std::sin(g_ctl.gradeF);
   // Grip: with the car gaining speed far faster than asked (a wheel spun on loose ground and caught, kicking the car up a
   // climb at twice the speed asked), the throttle is held back to GRIP_DRIVE for a moment. Not for a wheel off the
