@@ -1832,6 +1832,8 @@ struct DebugOverlay {
 struct PlanLine {
   std::vector<std::pair<char, std::vector<P3>>> lines;  // each in its kind's style: V forwards, v backwards
   std::vector<std::vector<float>> mapZ;                  // each line's heights as the driver sent them, before the ground probe
+  std::vector<P3> way;                                   // the line ahead the car would follow, however short the plan (not drawn: the rays')
+  std::vector<float> wayZ;                               // and its heights as sent
   double t = -1e9;
 } g_plan;
 constexpr double PLAN_STALE = 0.6;
@@ -2817,10 +2819,10 @@ int AllPeds(VehicleHandles &handles) {
 
 // Static things in the way of the car's next OBST_AHEAD m (a stop's length from 12 m/s, with the time it takes to
 // begin one), for the map driver (gta5_mapdrive.py, and drive.py's avoid), whose plan can lead
-// into what its map doesn't show: capsules swept along the way the car will go (SweepPath: the driver's plan line, the
-// blue line, which moves over where it steers round a thing; the arc the car is turning on when there is no fresh
-// plan or the nose is off it), from OBST_BACK behind its driven point (the inner side of its body in a turn) and on
-// straight past the plan's end; three side
+// into what its map doesn't show: capsules swept along the way the car will go (SweepPath: the line ahead the driver
+// sends beside its plan, the blue line's, which moves over where it steers round a thing and goes on where the plan
+// stops; the arc the car is turning on when there is none fresh or the nose is off it), from OBST_BACK behind its
+// driven point (the inner side of its body in a turn) and on straight past the line's end; three side
 // by side across its body and OBST_WIDEN beyond (a post or a pole anywhere in its width is met: thin lines a metre
 // apart passed either side of one), in two layers: from OBST_LOW m above its bottom (a kerb taller than about 0.2 m)
 // and up to OBST_TOP under its roof (a trailer's bed, a barrier's arm), against the map's collision and objects
@@ -2829,14 +2831,14 @@ int AllPeds(VehicleHandles &handles) {
 // back with no handle, silently), so a round sends six: one piece of the way, the near part (to OBST_SEG past the
 // nose) and the far part (on to OBST_AHEAD) turn about. A part is cut in straight pieces that leave the path by no
 // more than OBST_SAG (one piece on a straight, several round a tight bend: each piece of a part is swept in turn).
-// Along the plan the capsules follow the surface under it (SweepPath, SurfaceAt), each layer as high over the ground the wheels
+// The capsules follow the surface under the way (SweepPath, SurfaceAt), each layer as high over the ground the wheels
 // will be on there as over the car's own, and a piece is also cut where the path's height leaves its chord by more
-// than OBST_SAG (a crest, a dip). Along the arc they keep to the plane of the car's floor. A hit counts only on a surface facing
+// than OBST_SAG (a crest, a dip). A hit counts only on a surface facing
 // the car (its normal within asin(OBST_FACE) of level): a ramp, a bank or a speed bump faces up.
 // Asynchronous probes, a batch at most every OBST_EVERY s, read once all are done: "x,y" m right and forward of the
 // car's origin for each hit, comma separated pairs in brackets (each piece's latest round). The hits on ground that faces up are kept beside them
-// (g_obstRise: "x,y,h,g", h m above the ground under the car, g that of the swept path's ground there, null along the
-// arc): a trailer's loading ramp or a bank, or the road rising ahead where the capsules keep to the car's plane.
+// (g_obstRise: "x,y,h,g", h m above the ground under the car, g that of the swept path's ground there; null where
+// none): a trailer's loading ramp or a bank.
 // Every hit is also kept whole (g_obstRays: "x,y,h,kind,model,nx,ny,nz,ray,s,round,way,g"), undersides too: kind is the entity's
 // type as the game gives it (0 the map, 1 a ped, 2 a vehicle, 3 an object), model its model's hash (0 for the map),
 // nx, ny the surface's normal m right and forward of the car and nz up (the world's up, not the car's), ray the line
@@ -2853,15 +2855,16 @@ constexpr int OBST_FLAGS = 1 | 16, OBST_OPTIONS = 1 | 4;  // map and objects; gl
 constexpr int OBST_PIECES = 8;  // pieces of a part at most (the last stretched to the part's end)
 // m: a point's probed ground is kept while it stays within PATH_Z_STEP, plus PATH_Z_DRIFT for each metre between, of
 // the height the path's grade or the driver's own rise or fall carries on from the last point kept; m per m: the
-// steepest grade carried on (a dirt climb reaches 0.7); m between the ground probes past the plan's end
-constexpr float PATH_Z_STEP = 0.15f, PATH_Z_DRIFT = 0.06f, PATH_Z_GRADE = 0.8f, PATH_EXTEND_STEP = 2.0f;
+// steepest grade carried on (dirt climbs and descents reach 0.8); m between the ground probes past the plan's end
+constexpr float PATH_Z_STEP = 0.15f, PATH_Z_DRIFT = 0.06f, PATH_Z_GRADE = 1.0f, PATH_EXTEND_STEP = 2.0f;
+constexpr float PATH_Z_TURN = 0.25f;  // m per m: the most a point's grade may differ from the next one's, for a change of grade it carries on
 // the surface probes under the path (SurfaceAt): m above and below the height guessed, at most this many new ones a
 // round (the rest wait for later rounds, the plan's own ground standing in), on a grid of this many m
 constexpr float SURFACE_ABOVE = 2.5f, SURFACE_BELOW = 4.0f, SURFACE_GRID = 0.25f;
 constexpr int SURFACE_PROBES = 8;
 
 std::string g_obstRise, g_obstRays, g_obstSwept;
-int g_obstPlan = 0;  // the last round swept the driver's plan (1), or the car's arc (0)
+int g_obstPlan = 0;  // the last round swept the driver's plan (1), the way ahead it sends beside it (2), or the car's arc (0)
 float g_obstBottom = 0;  // the car's model's bottom, under its origin
 
 // the rays view's colours (DrawRays and its legend)
@@ -2885,7 +2888,7 @@ struct ObstHit {
   unsigned model;
   int ray, round;
   float s, way;
-  float ground;  // the swept path's ground at s (world z); NaN along the arc
+  float ground;  // the swept path's ground at s (world z); NaN: none
 };
 
 using ObjectHandles = std::array<int, 8192>;
@@ -2932,7 +2935,7 @@ static int HitKind(Entity e, double now, unsigned *model) {
 }
 
 // the way the sweep follows, in world x, y with metres along it from the driven point (negative behind), and the
-// ground under it (world z; NaN along the arc)
+// ground under it (world z)
 struct ObstPath {
   std::vector<float> x, y, s, z;
 };
@@ -2981,13 +2984,14 @@ static bool SurfaceAt(float x, float y, float guess, double now, int &budget, fl
   return true;
 }
 
-// the driver's plan line while it is fresh and the nose is within OBST_OFF_PLAN of it (the plan is the car's own way,
-// moved over round what it steers past), else the arc the car is turning on; from OBST_BACK behind the driven point,
-// and on straight past the end (a plan that ends at a stop for a thing still has the thing swept). Along the plan, the
-// ground under it from the car's own (bottom: its model's, under its origin) on: the surface under each point
-// (SurfaceAt; until probed, the plan's own ground) while it keeps to the grade the path ran at, or to the driver's own
-// rise or fall, from the last point kept (PATH_Z_*), else the nearer of those carried on, so a probe that found a wall's
-// top or a deck under the road is not taken for the road; past the plan's end, probed along the straight on likewise
+// the way ahead the driver sends beside its plan (the plan's line, on past where the plan stops: at a stop the plan is
+// empty), else its plan line, while fresh and the nose is within OBST_OFF_PLAN of it (the car's own way, moved over
+// round what it steers past), else the arc the car is turning on; from OBST_BACK behind the driven point, and on
+// straight past the end. The ground under it from the car's own (bottom: its model's, under its origin) on: the surface
+// under each point (SurfaceAt; until probed, the line's own ground, or the game's along the arc) while it keeps to the
+// grade the path ran at, or to the driver's own rise or fall, from the last point kept, or the next point carries its
+// change of grade on (PATH_Z_*), else the nearer of those carried on, so a probe that found a wall's top or a deck
+// under the road is not taken for the road
 static ObstPath SweepPath(const Vector3 &o, float bottom, float front, double now, int &onPlan) {
   ObstPath p;
   float h = g_m.heading * DEG, fx = -std::sin(h), fy = std::cos(h);
@@ -3004,77 +3008,111 @@ static ObstPath SweepPath(const Vector3 &o, float bottom, float front, double no
   float slope = std::tan(std::clamp(g_m.grade, -1.2f, 1.2f)), zc = o.z + bottom;
   add(o.x - fx * OBST_BACK, o.y - fy * OBST_BACK, zc - OBST_BACK * slope);
   add(o.x, o.y, zc);
-  // the last point whose ground was kept (at first the car's own), the grade the path ran at there, and the height
-  // the driver sent for it (NaN: none to go by)
-  float keptZ = zc, keptS = 0, keptSent = NAN, grade = std::clamp(slope, -PATH_Z_GRADE, PATH_Z_GRADE);
-  int budget = SURFACE_PROBES;
-  auto keep = [&](float s, float z, float mz) {
-    float tol = PATH_Z_STEP + PATH_Z_DRIFT * (s - keptS), byGrade = keptZ + (s - keptS) * grade;
-    float bySent = std::isfinite(keptSent) && std::isfinite(mz) ? keptZ + mz - keptSent : NAN;
-    if (!(std::fabs(z - byGrade) <= tol || std::fabs(z - bySent) <= tol))
-      return std::isfinite(bySent) && (!std::isfinite(z) || std::fabs(z - bySent) < std::fabs(z - byGrade)) ? bySent : byGrade;
-    grade = std::clamp((z - keptZ) / std::max(s - keptS, 0.5f), -PATH_Z_GRADE, PATH_Z_GRADE);
-    keptZ = z, keptS = s, keptSent = mz;
-    return z;
+  // First each point's ground as probed (NaN: none) and the height the driver sent for it, then what is kept of them.
+  // The last point gathered: where, how far along, its height (or the guess carried on), the grade to it, the one before
+  struct Cand {
+    float x, y, s, z, mz;
+    bool surface;  // z is the surface's (SurfaceAt), not a stand-in for it
   };
-  onPlan = 0;
-  const std::vector<P3> *plan = nullptr;
-  const std::vector<float> *sent = nullptr;
-  if (now - g_plan.t < PLAN_STALE)
-    for (size_t k = 0; k < g_plan.lines.size(); k++)
-      if (g_plan.lines[k].first == 'V' && g_plan.lines[k].second.size() >= 2) {
-        plan = &g_plan.lines[k].second;
-        sent = k < g_plan.mapZ.size() && g_plan.mapZ[k].size() == plan->size() ? &g_plan.mapZ[k] : nullptr;
+  std::vector<Cand> cs;
+  float lx = o.x, ly = o.y, ls = 0, lz = zc, lgrade = std::clamp(slope, -PATH_Z_GRADE, PATH_Z_GRADE), px = o.x - fx, py = o.y - fy;
+  int budget = SURFACE_PROBES;
+  auto gather = [&](float x, float y, float z, float mz, bool surface) {
+    float ds = std::hypot(x - lx, y - ly);
+    if (ds < 0.05f) return;
+    if (std::isfinite(z)) lgrade = std::clamp((z - lz) / std::max(ds, 0.5f), -PATH_Z_GRADE, PATH_Z_GRADE), lz = z;
+    else lz += ds * lgrade;
+    cs.push_back({x, y, ls + ds, z, mz, surface});
+    px = lx, py = ly, lx = x, ly = y, ls += ds;
+  };
+  // a point off the driver's lines gathered with its ground: the surface, else the game's ground (at points snapped
+  // to a half-metre grid, so later rounds find it in the cache), else none
+  auto probed = [&](float x, float y) {
+    float guess = lz + std::hypot(x - lx, y - ly) * lgrade, z = NAN;
+    bool surface = SurfaceAt(x, y, guess, now, budget, z);
+    if (!surface) {
+      P3 q{std::round(x * 2) / 2, std::round(y * 2) / 2, guess};
+      if (!GroundCached(q, now, z)) {
+        if (!GET_GROUND_Z_FOR_3D_COORD(q.x, q.y, q.z + PROBE_ABOVE, &z, FALSE, FALSE)) z = NAN;
+        g_ground.insert_or_assign(GroundKey(q), GroundHit{z, now});
       }
-  if (plan) {
+    }
+    gather(x, y, z, NAN, surface);
+  };
+  // whether the nose is within OBST_OFF_PLAN of a line
+  auto onLine = [&](const std::vector<P3> &line) {
     float nx = o.x + fx * front, ny = o.y + fy * front, best = 1e9f;
-    for (size_t i = 1; i < plan->size(); i++) {
-      const P3 &a = (*plan)[i - 1], &b = (*plan)[i];
+    for (size_t i = 1; i < line.size(); i++) {
+      const P3 &a = line[i - 1], &b = line[i];
       float dx = b.x - a.x, dy = b.y - a.y, l2 = std::max(dx * dx + dy * dy, 1e-6f);
       float u = std::clamp(((nx - a.x) * dx + (ny - a.y) * dy) / l2, 0.0f, 1.0f);
       best = std::min(best, std::hypot(a.x + u * dx - nx, a.y + u * dy - ny));
     }
-    if (best <= OBST_OFF_PLAN) {
-      onPlan = 1;
-      for (size_t i = 0; i < plan->size(); i++) {
-        const P3 &q = (*plan)[i];
-        if ((q.x - o.x) * fx + (q.y - o.y) * fy <= 0.5f) continue;
-        float s = p.s.back() + std::hypot(q.x - p.x.back(), q.y - p.y.back()), z = q.z;
-        SurfaceAt(q.x, q.y, q.z, now, budget, z);
-        // the plan's first point is the car's nose, at a height the driver guessed from the car's pitch, not the map's
-        add(q.x, q.y, keep(s, z, i > 0 && sent ? (*sent)[i] : NAN));
-      }
-    }
-  }
-  if (!onPlan) {
-    float k = g_m.v > 1.0f ? std::clamp(g_m.yawRate / g_m.v, -0.2f, 0.2f) : 0.0f;  // 1/m, left positive
-    for (float d = 1.0f; d <= front + OBST_AHEAD; d += 1.0f) {
-      float th = k * d, lx = std::fabs(k) > 1e-4f ? -(1.0f - std::cos(th)) / k : 0.0f, ly = std::fabs(k) > 1e-4f ? std::sin(th) / k : d;
-      add(o.x + fx * ly + fy * lx, o.y + fy * ly - fx * lx, NAN);  // lx m right, ly forward of the driven point
-    }
-  }
-  size_t n = p.x.size();
-  if (n >= 2 && p.s.back() < front + OBST_AHEAD) {
-    float dx = p.x[n - 1] - p.x[n - 2], dy = p.y[n - 1] - p.y[n - 2], d = std::max(std::hypot(dx, dy), 1e-6f);
-    float x0 = p.x[n - 1], y0 = p.y[n - 1], s0 = p.s[n - 1], end = front + OBST_AHEAD + 1.0f;
-    if (!onPlan) {
-      add(x0 + dx / d * (end - s0), y0 + dy / d * (end - s0), NAN);
+    return line.size() >= 2 && best <= OBST_OFF_PLAN;
+  };
+  onPlan = 0;
+  const std::vector<P3> *line = nullptr;
+  const std::vector<float> *sent = nullptr;
+  if (now - g_plan.t < PLAN_STALE) {
+    if (onLine(g_plan.way)) {
+      line = &g_plan.way, onPlan = 2;
+      sent = g_plan.wayZ.size() == line->size() ? &g_plan.wayZ : nullptr;
     } else {
-      // the surface probed every PATH_EXTEND_STEP m, else the game's ground (at points snapped to a half-metre grid,
-      // so later rounds find it in the cache), kept as the plan's points are
-      for (float s = std::min(s0 + PATH_EXTEND_STEP, end);; s = std::min(s + PATH_EXTEND_STEP, end)) {
-        float x = x0 + dx / d * (s - s0), y = y0 + dy / d * (s - s0), guess = keptZ + (s - keptS) * grade, z = NAN;
-        if (!SurfaceAt(x, y, guess, now, budget, z)) {
-          P3 q{std::round(x * 2) / 2, std::round(y * 2) / 2, guess};
-          if (!GroundCached(q, now, z)) {
-            if (!GET_GROUND_Z_FOR_3D_COORD(q.x, q.y, q.z + PROBE_ABOVE, &z, FALSE, FALSE)) z = NAN;
-            g_ground.insert_or_assign(GroundKey(q), GroundHit{z, now});
-          }
+      for (size_t k = 0; k < g_plan.lines.size(); k++)
+        if (g_plan.lines[k].first == 'V' && onLine(g_plan.lines[k].second)) {
+          line = &g_plan.lines[k].second, onPlan = 1;
+          sent = k < g_plan.mapZ.size() && g_plan.mapZ[k].size() == line->size() ? &g_plan.mapZ[k] : nullptr;
         }
-        add(x, y, keep(s, z, NAN));
-        if (s >= end) break;
-      }
     }
+  }
+  if (line) {
+    for (size_t i = 0; i < line->size(); i++) {
+      const P3 &q = (*line)[i];
+      if ((q.x - o.x) * fx + (q.y - o.y) * fy <= 0.5f) continue;
+      float z = q.z;
+      bool surface = SurfaceAt(q.x, q.y, q.z, now, budget, z);
+      // the line's first point is the car's nose, at a height the driver guessed from the car's pitch, not the map's
+      gather(q.x, q.y, z, i > 0 && sent ? (*sent)[i] : NAN, surface);
+    }
+  } else {
+    float k = g_m.v > 1.0f ? std::clamp(g_m.yawRate / g_m.v, -0.2f, 0.2f) : 0.0f;  // 1/m, left positive
+    for (float d = PATH_EXTEND_STEP; d <= front + OBST_AHEAD; d += PATH_EXTEND_STEP) {
+      float th = k * d, ax = std::fabs(k) > 1e-4f ? -(1.0f - std::cos(th)) / k : 0.0f, ay = std::fabs(k) > 1e-4f ? std::sin(th) / k : d;
+      float x = o.x + fx * ay + fy * ax, y = o.y + fy * ay - fx * ax;  // ax m right, ay forward of the driven point
+      probed(x, y);
+    }
+  }
+  if (ls < front + OBST_AHEAD) {  // on straight past the line's end
+    float dx = lx - px, dy = ly - py, d = std::max(std::hypot(dx, dy), 1e-6f), x0 = lx, y0 = ly, s0 = ls, end = front + OBST_AHEAD + 1.0f;
+    for (float s = std::min(s0 + PATH_EXTEND_STEP, end);; s = std::min(s + PATH_EXTEND_STEP, end)) {
+      float x = x0 + dx / d * (s - s0), y = y0 + dy / d * (s - s0);
+      probed(x, y);
+      if (s >= end) break;
+    }
+  }
+  // what is kept: the last point kept (at first the car's own), the grade the path ran at there, and the height the
+  // driver sent for it (NaN: none to go by). A point is kept when it stays near the height the path's grade or the
+  // driver's rise carries on to it, or when it and the next point are the surface's and the next carries its change
+  // of grade on (a climb steepening, a crest, a valley's floor), unlike a wall's top (the next point back down) or a
+  // dock's edge (level again); else the nearer of those heights stands in for it
+  float keptZ = zc, keptS = 0, keptSent = NAN, grade = std::clamp(slope, -PATH_Z_GRADE, PATH_Z_GRADE);
+  for (size_t i = 0; i < cs.size(); i++) {
+    const Cand &c = cs[i];
+    float tol = PATH_Z_STEP + PATH_Z_DRIFT * (c.s - keptS), byGrade = keptZ + (c.s - keptS) * grade, z = c.z;
+    float bySent = std::isfinite(keptSent) && std::isfinite(c.mz) ? keptZ + c.mz - keptSent : NAN;
+    float g1 = (c.z - keptZ) / std::max(c.s - keptS, 0.5f);
+    bool ok = std::fabs(z - byGrade) <= tol || std::fabs(z - bySent) <= tol;
+    if (!ok && c.surface && i + 1 < cs.size() && cs[i + 1].surface) {
+      float g2 = (cs[i + 1].z - z) / std::max(cs[i + 1].s - c.s, 0.5f);
+      ok = std::fabs(g1) <= PATH_Z_GRADE && std::fabs(g2 - g1) <= PATH_Z_TURN;
+    }
+    if (ok) {
+      grade = std::clamp(g1, -PATH_Z_GRADE, PATH_Z_GRADE);
+      keptZ = z, keptS = c.s, keptSent = c.mz;
+    } else {
+      z = std::isfinite(bySent) && (!std::isfinite(z) || std::fabs(z - bySent) < std::fabs(z - byGrade)) ? bySent : byGrade;
+    }
+    add(c.x, c.y, z);
   }
   return p;
 }
@@ -3108,7 +3146,7 @@ static int Pieces(const ObstPath &p, float a, float b, float *cuts) {
 }
 
 // the ground at a piece's two ends that its capsules are laid over: the path's, both moved alike so the chord passes as
-// far over the path between as under it (a crest stands over a piece's middle, a dip under it); NaN along the arc
+// far over the path between as under it (a crest stands over a piece's middle, a dip under it)
 static void PieceGround(const ObstPath &p, float a, float b, float &za, float &zb) {
   za = PathZ(p, a), zb = PathZ(p, b);
   if (!std::isfinite(za) || !std::isfinite(zb) || b - a < 1.0f) return;
@@ -3220,7 +3258,7 @@ void Obstacles(double now) {
   float ax, ay, bx, by, za, zb;
   PathAt(path, sa, ax, ay), PathAt(path, sb, bx, by);
   PieceGround(path, sa, sb, za, zb);
-  grounded = g_obstPlan && std::isfinite(za) && std::isfinite(zb);
+  grounded = std::isfinite(za) && std::isfinite(zb);
   pieceEnds[0] = Vector3{ax, 0, ay, 0, PathZ(path, sa), 0}, pieceEnds[1] = Vector3{bx, 0, by, 0, PathZ(path, sb), 0};
   swept = std::move(path);
   wx = (bx - ax) / std::max(std::hypot(bx - ax, by - ay), 1e-3f), wy = (by - ay) / std::max(std::hypot(bx - ax, by - ay), 1e-3f);
@@ -3355,7 +3393,7 @@ void DrawRays(double now) {
       }
     }
   DrawRaysLegend();
-  DrawText(g_obstPlan ? "rays along the plan, over its ground" : "rays along the arc, on the car's plane", 0.985f, 0.62f, 0.33f, 200, 200, 255);
+  DrawText(g_obstPlan == 2 ? "rays along the way ahead, over its surface" : g_obstPlan ? "rays along the plan, over its surface" : "rays along the arc, over its surface", 0.985f, 0.62f, 0.33f, 200, 200, 255);
   if (now - g_rayDbg.t > PLAN_STALE) return;
   for (const auto &[kind, pts] : g_rayDbg.marks) {
     const Rgb &col = kind == 'L' ? SAID_LIP : kind == 'S' ? SAID_SIDE : kind == 'A' ? SAID_ROUND : SAID_THING;
@@ -3374,7 +3412,7 @@ void DrawRays(double now) {
 // foot's place, velocity and world height (its middle, about a metre up), within NEARBY_PED_*; "obst":[[x, y], ...], "obstAhead":OBST_AHEAD: Obstacles' hits;
 // "rise":[[x, y, h, g], ...]: its hits on ground that faces up; "rays":[[x, y, h, kind, model, nx, ny, nz, ray, s, round,
 // way, g], ...]: every hit with what was hit and how its surface faces; "swept":[[x0, y0, x1, y1, r, ray, round], ...]: what
-// each capsule looked at; "obstPlan": 1 while they sweep the driver's plan line, 0 the car's arc
+// each capsule looked at; "obstPlan": 2 while they sweep the way ahead the driver sends, 1 its plan line, 0 the car's arc
 std::string Nearby(double now) {
   static std::string out;
   static double next = 0;
@@ -5165,6 +5203,21 @@ void HandleMessage(const Message &m, double now) {
         if (OnGround(kind, p.z, z)) p.z = z;
       }
       if (pts.size() >= 2) g_plan.lines.emplace_back(kind, std::move(pts)), g_plan.mapZ.push_back(std::move(sent));
+    }
+    // way: "x,y,z;..." the line ahead for the rays (drive.py send_plan), on the game's ground as the plan's points
+    g_plan.way.clear(), g_plan.wayZ.clear();
+    std::stringstream ws(MsgStr(m, "way"));
+    while (std::getline(ws, tok, ';')) {
+      P3 p;
+      if (std::sscanf(tok.c_str(), "%f,%f,%f", &p.x, &p.y, &p.z) != 3) continue;
+      g_plan.wayZ.push_back(p.z);
+      float z;
+      if (!GroundCached(p, now, z)) {
+        if (!GET_GROUND_Z_FOR_3D_COORD(p.x, p.y, p.z + PROBE_ABOVE, &z, FALSE, FALSE)) z = NAN;
+        g_ground.insert_or_assign(GroundKey(p), GroundHit{z, now});
+      }
+      if (OnGround('V', p.z, z)) p.z = z;
+      g_plan.way.push_back(p);
     }
     g_plan.t = now;
   } else if (type == "debugGeo") {
