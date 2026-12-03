@@ -2805,12 +2805,14 @@ int AllPeds(VehicleHandles &handles) {
 
 // Static things in the way of the car's next OBST_AHEAD m (a stop's length from 12 m/s, with the time it takes to
 // begin one), for the map driver (gta5_mapdrive.py, and drive.py's avoid), whose plan can lead
-// into what its map doesn't show: rays from the front bumper along the arc the car is turning on, at either side of its
-// body (OBST_WIDEN out) and its middle, OBST_LOW m above its bottom (a kerb taller than about 0.2 m), OBST_HIGH and
-// OBST_TOP (just under its roof: a trailer's bed, a barrier's arm, which the lower two pass under), against the map's
-// collision and objects (props, posts), not vehicles or peds. The game starts no more than ten such probes at once
-// (the eleventh and on come back with no handle, silently), so the nine lines are sent as their first OBST_SEG m and
-// as the rest of the way to OBST_AHEAD, turn about. A hit counts only on a surface facing
+// into what its map doesn't show: capsules swept from the front bumper along the arc the car is turning on, three side
+// by side across its body and OBST_WIDEN beyond (a post or a pole anywhere in its width is met: thin lines a metre
+// apart passed either side of one), in two layers: from OBST_LOW m above its bottom (a kerb taller than about 0.2 m)
+// and up to OBST_TOP under its roof (a trailer's bed, a barrier's arm), against the map's collision and objects
+// (props, posts), not vehicles or peds. See-through surfaces count (chain-link, mesh fences: OBST_OPTIONS keeps only
+// glass and what has no collision out). The game starts no more than ten such tests at once (the eleventh and on come
+// back with no handle, silently), so the six are sent as their first OBST_SEG m and as the rest of the way to
+// OBST_AHEAD, turn about. A hit counts only on a surface facing
 // the car (its normal within asin(OBST_FACE) of level): a road rising ahead, a ramp or a speed bump faces up.
 // Asynchronous probes, a batch at most every OBST_EVERY s, read once all are done: "x,y" m right and forward of the
 // car's origin for each hit, comma separated pairs in brackets. The hits on ground that faces up are kept beside them
@@ -2819,11 +2821,11 @@ int AllPeds(VehicleHandles &handles) {
 // Every hit is also kept whole (g_obstRays: "x,y,h,kind,model,nx,ny,nz,ray"), undersides too: kind is the entity's
 // type as the game gives it (0 the map, 1 a ped, 2 a vehicle, 3 an object), model its model's hash (0 for the map),
 // nx, ny the surface's normal m right and forward of the car and nz up (the world's up, not the car's), ray the line
-// that met it (side 0..2 left to right times 3, plus height 0..2 low to top, plus 10 on the lines' far part, plus
+// that met it (side 0..2 left to right times 3, plus layer 0..1 low to top, plus 10 on the lines' far part, plus
 // 100 for a far part's hit behind what the same line's near part met: those are in neither of the other lists).
-constexpr float OBST_AHEAD = 36.0f, OBST_SEG = 12.0f, OBST_LOW = 0.3f, OBST_HIGH = 0.9f, OBST_TOP = 0.15f, OBST_WIDEN = 0.2f, OBST_FACE = 0.6f;
+constexpr float OBST_AHEAD = 36.0f, OBST_SEG = 12.0f, OBST_LOW = 0.3f, OBST_TOP = 0.15f, OBST_WIDEN = 0.2f, OBST_FACE = 0.6f;
 constexpr double OBST_EVERY = 0.07;  // a round is one half of the lines' length: each half every other round
-constexpr int OBST_FLAGS = 1 | 16;
+constexpr int OBST_FLAGS = 1 | 16, OBST_OPTIONS = 1 | 4;  // map and objects; glass and no-collision left out, see-through kept
 
 std::string g_obstRise, g_obstRays;
 
@@ -2871,8 +2873,8 @@ static int HitKind(Entity e, double now, unsigned *model) {
 }
 
 std::string Obstacles(double now) {
-  constexpr int SIDES = 3, HEIGHTS = 3;
-  static std::array<int, SIDES * HEIGHTS> tests{};  // nine: under the game's ten at once
+  constexpr int SIDES = 3, HEIGHTS = 2;
+  static std::array<int, SIDES * HEIGHTS> tests{};  // six: under the game's ten at once
   static std::string freshRays, nearRays;
   static unsigned freshMet = 0, nearMet = 0;  // the lines whose near part met something, a bit each: this round's, the last near round's
   static bool pending = false;
@@ -2893,7 +2895,7 @@ std::string Obstacles(double now) {
         waiting = true;
         continue;
       }
-      int line = static_cast<int>(&test - tests.data()), ray = line + (farHalf ? 10 : 0);
+      int line = static_cast<int>(&test - tests.data()), ray = line / HEIGHTS * 3 + line % HEIGHTS + (farHalf ? 10 : 0);
       test = 0;
       if (result != 2 || !hit || !v) continue;
       // a line whose near part met something has its far part behind that: where the road rises the far part
@@ -2948,10 +2950,13 @@ std::string Obstacles(double now) {
   int n = 0;
   farHalf = !farHalf;
   static bool told = false;
-  for (float side : {mn.x - OBST_WIDEN, 0.0f, mx.x + OBST_WIDEN})
-    for (float z : {mn.z + OBST_LOW, mn.z + OBST_HIGH, mx.z - OBST_TOP}) {
+  // three capsules side by side reach OBST_WIDEN past either side; two layers of them from OBST_LOW to OBST_TOP under the roof
+  float r = (mx.x - mn.x + 2 * OBST_WIDEN) / 6, layer = (mx.z - OBST_TOP - mn.z - OBST_LOW) / 4;
+  r = std::max(r, layer);
+  for (float side : {mn.x - OBST_WIDEN + r, (mn.x + mx.x) / 2, mx.x + OBST_WIDEN - r})
+    for (float z : {mn.z + OBST_LOW + r, mx.z - OBST_TOP - r}) {
       Vector3 a = at(farHalf ? OBST_SEG : 0.0f, side, z), b = at(farHalf ? OBST_AHEAD : OBST_SEG, side, z);
-      tests[n] = START_SHAPE_TEST_LOS_PROBE(a.x, a.y, a.z, b.x, b.y, b.z, OBST_FLAGS, v, 7);
+      tests[n] = START_SHAPE_TEST_CAPSULE(a.x, a.y, a.z, b.x, b.y, b.z, r, OBST_FLAGS, v, OBST_OPTIONS);
       if (!tests[n++] && !told) {
         told = true;
         Log("obstacle rays: a probe did not start (too many at once?): that line is blind");
