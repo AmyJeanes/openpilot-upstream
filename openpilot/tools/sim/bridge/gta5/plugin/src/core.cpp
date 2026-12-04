@@ -243,6 +243,7 @@ struct Control {
   double gripUntil = -1; // the throttle held back until then: a spinning wheel caught
   int gripCuts = 0;      // times that began, counted up so a 20 Hz reader misses none
   float revI = 0;        // backing up: reverse pedal added while the car is still short of the speed asked
+  float revB = 0;        // backing too fast: braking (m/s^2) added while the car is still over the speed asked
 } g_ctl;
 
 // The path curvature per unit of steer bias. The game turns the wheels less the faster the car goes: steertest on the
@@ -1333,10 +1334,31 @@ void ApplyControls(float dt, double now) {
   if (std::fabs(speed) >= REST_MPS) g_ctl.restFrom = -1;
   else if (g_ctl.restFrom < 0) g_ctl.restFrom = now;
   int want = g_ctl.reverse > 0 && !g_user.gas ? -1 : 1;
+  // Backing, the car is braked with the throttle, as the game itself does it (as its brake pedal brakes a car going
+  // forwards): the handbrake locks the rear wheels, and backing down a steep slope the car slewed round and slid off its
+  // line. Only while it backs at REV_BRAKE_MPS or more, so that the throttle never takes it forwards.
+  constexpr float REV_BRAKE_MPS = 0.5f;
+  if (g_ctl.gear < 0) g_ctl.gradeF += (1.0f - std::exp(-dt / 0.4f)) * (g_m.grade - g_ctl.gradeF);
+  auto brakeBacking = [&](float over) {
+    // over: m/s faster backwards than wanted, braked towards 0.3 (inside the switch's band, so that down a steep slope
+    // the throttle holds the car rather than going on and off): gravity's pull down the slope behind (the car facing up
+    // it) less what coasting takes, and a share of the rest summed
+    float lag = over - 0.3f;
+    g_ctl.revB = std::clamp(g_ctl.revB + 1.5f * lag * dt, -2.0f, 8.0f);
+    float pull = std::max(9.81f * std::sin(g_ctl.gradeF), 0.0f), coast = g_cfg.coastAccel + g_cfg.coastPerSpeed * std::fabs(speed);
+    float mean = 0, throttle = BrakeFor(pull - coast + 2.0f * lag + g_ctl.revB, mean);
+    if (throttle > 0) throttle = std::clamp(throttle, g_cfg.throttleEdge, 0.6f);
+    handbrake(false);
+    pedals(throttle, 0, std::min(mean, 0.6f), 0, true);
+  };
   if (want != g_ctl.gear) {
     if (g_user.gas || (g_ctl.restFrom >= 0 && now - g_ctl.restFrom >= SHIFT_S)) {
       g_ctl.gear = want;
       g_ctl.tooFast = false;
+    } else if (g_ctl.gear < 0 && speed < -REV_BRAKE_MPS) {
+      g_ctl.lonI = 0;
+      brakeBacking(-speed);
+      return;
     } else if (g_ctl.gear < 0 || speed < 0.5f) {
       // to a stand with the handbrake (neither pedal brakes a car both ways), and held
       g_ctl.lonI = 0;
@@ -1358,31 +1380,35 @@ void ApplyControls(float dt, double now) {
     // pedal for the grade as the throttle has it going forwards (REV_PER_ACCEL from reverseGain's 0.07 over the edge for
     // 1.5 m/s^2), and a share summed while it is still short
     constexpr float REV_PER_ACCEL = 0.047f, REV_I_MAX = 0.3f;
-    g_ctl.gradeF += (1.0f - std::exp(-dt / 0.4f)) * (g_m.grade - g_ctl.gradeF);
     float climb = std::max(-9.81f * std::sin(g_ctl.gradeF), 0.0f);
     g_ctl.revI = err > 0.2f ? std::min(g_ctl.revI + 0.1f * err * dt, REV_I_MAX) : std::max(g_ctl.revI - 0.2f * dt, 0.0f);
-    // backing down a slope the car gains speed with the pedal at its edge: the handbrake then, with the pedal kept
-    // where it is (seen in the game: let go there, the reverse lights went out for a moment in the middle of a move)
-    g_ctl.tooFast = err < (g_ctl.tooFast ? -0.2f : -0.5f);
+    g_ctl.drive = 0;
+    // backing down a slope the car gains speed with the pedal at its edge: the pedal let go and the throttle brakes it
+    // (the reverse lights go out meanwhile)
+    g_ctl.tooFast = speed < -REV_BRAKE_MPS && err < (g_ctl.tooFast ? -0.2f : -0.5f);
+    if (g_ctl.tooFast) {
+      brakeBacking(-err);
+      return;
+    }
     float edge = g_cfg.pedalPulse > 0 ? g_cfg.brakeEdge : 0.15f;
     float brake = std::clamp(edge + g_cfg.reverseGain * err + REV_PER_ACCEL * climb + g_ctl.revI, edge, 0.9f);
-    handbrake(g_ctl.tooFast);
-    g_ctl.drive = 0;
+    handbrake(false);
     pedals(0, brake, 0, brake, false);
     return;
   }
-  g_ctl.revI = 0;
+  g_ctl.revI = g_ctl.revB = 0;
   bool stopped = std::fabs(speed) < 0.3f;
   if (stopped && accel <= 0) {
     g_ctl.lonI = 0;  // holding at a stop can't decelerate further; integrating that would block pulling away
   } else {
     // upward the integral may reach full throttle: at speed the game's drive falls well short of the flat throttle table.
-    // Downward it may cancel the slope term too (up steep climbs the car drives harder than table plus slope term), but
-    // past -1.5 it falls only LON_SLOPE_FALL a second, so a wheel's kick does not starve the throttle after it.
+    // Downward it may cancel the slope term too, up or down: up steep climbs the car drives harder than table plus slope
+    // term, and down steep descents it brakes less than asked (held at -1.5 there it ran 0.8 m/s over the speed asked).
+    // Past -1.5 it falls only LON_SLOPE_FALL a second, so a wheel's kick does not starve the throttle after it.
     constexpr float LON_FLOOR = -1.5f, LON_SLOPE_FALL = 1.0f;
     float was = g_ctl.lonI, next = g_ctl.lonI + 2.0f * (accel - g_m.aMeas) * dt;
     if (next < LON_FLOOR) next = std::max(next, std::min(was, LON_FLOOR) - LON_SLOPE_FALL * dt);
-    g_ctl.lonI = std::clamp(next, LON_FLOOR - std::max(9.81f * std::sin(g_ctl.gradeF), 0.0f), 6.0f);
+    g_ctl.lonI = std::clamp(next, LON_FLOOR - 9.81f * std::fabs(std::sin(g_ctl.gradeF)), 6.0f);
     if (stopped) g_ctl.lonI = std::max(0.0f, g_ctl.lonI);
     // not wound up while the grip hold keeps the throttle back: let go, it took the throttle from a third to full in 0.5 s
     if (now < g_ctl.gripUntil) g_ctl.lonI = std::min(g_ctl.lonI, was);
