@@ -244,6 +244,9 @@ struct Control {
   int gripCuts = 0;      // times that began, counted up so a 20 Hz reader misses none
   float revI = 0;        // backing up: reverse pedal added while the car is still short of the speed asked
   float revB = 0;        // backing too fast: braking (m/s^2) added while the car is still over the speed asked
+  float climbUp = 0;     // up a steep climb: throttle let over the climb's ceiling while the car stood short of going
+  float climbStood = 0;  // s the climb's ceiling has held the car standing, not gaining speed
+  bool climbCap = false; // the climb's ceiling held the throttle back last frame
 } g_ctl;
 
 // The path curvature per unit of steer bias. The game turns the wheels less the faster the car goes: steertest on the
@@ -1103,6 +1106,20 @@ float ThrottleFor(float drive, float &mean) {
   return mean;
 }
 
+// The drive ThrottleFor gives this throttle for, from the pedal's edge up (the throttle's mean); full throttle and over
+// limits nothing.
+float DriveFor(float throttle) {
+  bool pulsed = g_cfg.pedalPulse > 0;
+  float edge = pulsed ? std::clamp(g_cfg.throttleEdge, 0.05f, 0.29f) : 0.15f;
+  float least = pulsed ? std::clamp(g_cfg.throttleEdgeDrive, 0.1f, 3.4f) : 0.0f;
+  if (throttle <= edge) return least * std::max(throttle, 0.0f) / edge;
+  const float THROTTLE[] = {edge, 0.3f, 0.5f, 0.75f, 1.0f};
+  const float DRIVE[] = {least, 3.5f, 6.3f, 7.5f, 8.1f};
+  for (int i = 1; i < 5; i++)
+    if (throttle < THROTTLE[i]) return DRIVE[i - 1] + (DRIVE[i] - DRIVE[i - 1]) * (throttle - THROTTLE[i - 1]) / (THROTTLE[i] - THROTTLE[i - 1]);
+  return 1e9f;
+}
+
 // The brake that slows the car this much more than coasting does, likewise.
 float BrakeFor(float beyond, float &mean) {
   mean = 0;
@@ -1284,8 +1301,8 @@ void ApplyControls(float dt, double now) {
     if (g_ctl.wasLive) ReleaseControls();
     g_ctl.wasLive = false;
     g_curvGain.applied.clear();
-    g_ctl.latI = g_ctl.lonI = g_ctl.drive = 0;
-    g_ctl.braking = false;
+    g_ctl.latI = g_ctl.lonI = g_ctl.drive = g_ctl.climbUp = g_ctl.climbStood = 0;
+    g_ctl.braking = g_ctl.climbCap = false;
     g_ctl.steerOut = g_ctl.throttleOut = g_ctl.brakeOut = 0;
     return;
   }
@@ -1410,8 +1427,9 @@ void ApplyControls(float dt, double now) {
     if (next < LON_FLOOR) next = std::max(next, std::min(was, LON_FLOOR) - LON_SLOPE_FALL * dt);
     g_ctl.lonI = std::clamp(next, LON_FLOOR - 9.81f * std::fabs(std::sin(g_ctl.gradeF)), 6.0f);
     if (stopped) g_ctl.lonI = std::max(0.0f, g_ctl.lonI);
-    // not wound up while the grip hold keeps the throttle back: let go, it took the throttle from a third to full in 0.5 s
-    if (now < g_ctl.gripUntil) g_ctl.lonI = std::min(g_ctl.lonI, was);
+    // not wound up while the grip hold or a climb's ceiling keeps the throttle back: let go, it took the throttle from a
+    // third to full in 0.5 s
+    if (now < g_ctl.gripUntil || g_ctl.climbCap) g_ctl.lonI = std::min(g_ctl.lonI, was);
   }
   if (g_user.gas) g_ctl.lonI = 0;
   // a real Model 3 delivers the requested acceleration on any grade (openpilot sends it open loop), so add what gravity
@@ -1461,6 +1479,28 @@ void ApplyControls(float dt, double now) {
   float from = speed < 3.0f ? std::max(g_ctl.drive, std::max(grade, 0.0f) + g_cfg.coastAccel) : g_ctl.drive;
   float drive = hold || hard ? 0.0f : std::min(u - coast, from + DRIVE_RISE * dt);
   if (grip) drive = std::min(drive, GRIP_DRIVE);
+  // Up a steep climb the throttle is kept to CLIMB_MARGIN over what holds the car's speed there (CLIMB_HOLD, measured on
+  // the test car), less as slowing is asked: over it a wheel spins on the loose ground and catches, and the car is kicked
+  // up to twice the speed asked (drive logs 3-4 Dec, climbs over 0.35 rad: a kick within 0.6 s after 40-75 % of the
+  // ticks the throttle was 0.1 over the hold, 5-8 % under it). A hill start's throttle, the slope term over the coasting
+  // (full throttle up 0.8 rad), is kept to it too. Once it has held the car standing, not gaining speed, CLIMB_STALL_S,
+  // the ceiling rises CLIMB_STALL_RISE a second, so a climb it does not hold is still made; it comes back down only while
+  // the car still gains speed, or off the climb.
+  constexpr float CLIMB_GRADE = 0.25f, CLIMB_HOLD0 = 0.27f, CLIMB_HOLD_PER_RAD = 0.35f, CLIMB_MARGIN = 0.06f, CLIMB_STALL_RISE = 0.15f;
+  constexpr float CLIMB_STALL_S = 0.5f;
+  g_ctl.climbCap = false;
+  if (!hold && !hard && !g_user.gas && g_ctl.gradeF > CLIMB_GRADE) {
+    float ceiling = CLIMB_HOLD0 + CLIMB_HOLD_PER_RAD * g_ctl.gradeF + CLIMB_MARGIN * std::clamp(1.0f + accel, 0.0f, 1.0f) + g_ctl.climbUp;
+    float most = DriveFor(ceiling);
+    if (drive > most) {
+      drive = most;
+      g_ctl.climbCap = true;
+      g_ctl.climbStood = speed < 0.5f && g_m.aMeas < 0.3f ? g_ctl.climbStood + dt : 0.0f;
+      if (g_ctl.climbStood > CLIMB_STALL_S) g_ctl.climbUp = std::min(g_ctl.climbUp + CLIMB_STALL_RISE * dt, 0.5f);
+    }
+  }
+  if (!g_ctl.climbCap) g_ctl.climbStood = 0;
+  if (g_ctl.gradeF <= CLIMB_GRADE || (speed > 2.0f && g_m.aMeas > 0.3f)) g_ctl.climbUp = std::max(g_ctl.climbUp - 2.0f * CLIMB_STALL_RISE * dt, 0.0f);
   g_ctl.drive = std::max(drive, 0.0f);
   if (hold) {
   } else if (hard) {
@@ -4752,7 +4792,8 @@ void Publish(double now, bool inVehicle) {
       << ",\"latI\":" << Num(g_ctl.latI) << ",\"curvGain\":" << Num(g_curvGain.At(g_m.v)) << ",\"curvGainLow\":" << Num(g_curvGain.low)
       << ",\"gainSchedule\":" << (g_curvGain.schedule ? "true" : "false") << ",\"lonI\":" << Num(g_ctl.lonI) << ",\"hold\":" << (g_ctl.holding ? "true" : "false")
       << ",\"gear\":" << g_ctl.gear << ",\"brakeLights\":" << (g_ctl.braking ? "true" : "false")
-      << ",\"grip\":" << (now < g_ctl.gripUntil ? "true" : "false") << ",\"gripCuts\":" << g_ctl.gripCuts << "}"
+      << ",\"grip\":" << (now < g_ctl.gripUntil ? "true" : "false") << ",\"gripCuts\":" << g_ctl.gripCuts
+      << ",\"climbCap\":" << (g_ctl.climbCap ? "true" : "false") << "}"
       << ",\"allWheels\":" << (g_m.allWheels ? "true" : "false")
       << ",\"collisions\":" << g_m.collisions << ",\"bodyHealth\":" << Num(g_m.bodyHealth)
       << ",\"camHeight\":" << Num(CameraHeight(now)) << ",\"vehicleAhead\":" << Num(VehicleAhead(now));
