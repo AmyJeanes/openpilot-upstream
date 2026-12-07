@@ -29,22 +29,22 @@ constexpr size_t HEAD_INVISIBLE = 931;  // ShouldMakeFollowPedHeadInvisible: a f
 constexpr size_t REL_PITCH = 936;       // AttachParentRelativePitch, min and max (deg)
 constexpr size_t REL_HEADING = 976;     // AttachParentRelativeHeading, min and max (deg)
 // ...ForScriptedVehAnim: the limits the camera blends to while the ped plays a scripted animation (task 0x86), as the
-// hands pose is while the car is driven for the player; read every frame (DEFAULT_POV_CAMERA: heading -20..20, pitch to 5)
+// hands pose is while the car is driven for the player; read every frame (DEFAULT_POV_CAMERA: heading -20..20, pitch up to 5)
 constexpr size_t ANIM_PITCH = 960, ANIM_HEADING = 1008;
 constexpr size_t READ = 1024;
 constexpr uint32_t DEFAULT_POV_CAMERA = 0x3FE7388D;  // joaat("default_pov_camera")
 
-// camCinematicMountedCamera, the live camera: its metadata, and the heading limits it copies from it when it is made
-// (pitch it reads from the metadata every frame), so a camera already running is given the new ones too. Its
+// camCinematicMountedCamera, the live camera: its metadata, and the pitch and heading limits it copies from it when it
+// is made (+410h from +3A8h, +418h from +3D0h), so a camera already running is given the metadata's as they are. Its
 // constructor's copy of them, which the camera's vtable is found from: movss xmm1, [rax+3D0h]; movss [rsi+418h], xmm1;
 // the same for +3D4h/+41Ch. A little before it: lea rax, [vtable]; mov [rsi], rax; mov [rsi+230h], rdi.
-constexpr size_t CAM_META = 0x230, CAM_HEADING = 0x418;
+constexpr size_t CAM_META = 0x230, CAM_PITCH = 0x410, CAM_HEADING = 0x418;
 constexpr uint8_t COPY_HEADING[] = {0xF3, 0x0F, 0x10, 0x88, 0xD0, 0x03, 0x00, 0x00, 0xF3, 0x0F, 0x11, 0x8E, 0x18, 0x04, 0x00, 0x00,
                                     0xF3, 0x0F, 0x10, 0x88, 0xD4, 0x03, 0x00, 0x00, 0xF3, 0x0F, 0x11, 0x8E, 0x1C, 0x04, 0x00, 0x00};
 constexpr uint8_t SET_VTABLE[] = {0x48, 0x89, 0x06, 0x48, 0x89, 0xBE, 0x30, 0x02, 0x00, 0x00};  // after lea rax, [rip+rel32]
 
-// the widened limits; pitch is only ever widened, never narrowed
-constexpr float WIDE_HEADING = 180.0f, WIDE_PITCH_DOWN = -60.0f, WIDE_PITCH_UP = 50.0f;
+// the widened heading; pitch stays the camera's own (more shows the player's neck), and in a scripted animation is that too
+constexpr float WIDE_HEADING = 180.0f;
 
 struct Cam {
   uintptr_t at = 0;
@@ -223,9 +223,11 @@ int PatchLive() {
     for (size_t i = 0; i + 8 <= n; i += 8) {
       if (At<uintptr_t>(b, i) != g_camVtable) continue;
       uintptr_t at = a + i, meta = 0, vt = 0;
-      float heading[2];
-      if (!Copy(&meta, at + CAM_META, 8) || !metas.count(meta) || !Copy(heading, meta + REL_HEADING, sizeof(heading))) continue;
-      if (Copy(&vt, at, 8) && vt == g_camVtable && Write(at + CAM_HEADING, heading, sizeof(heading))) set++;
+      float heading[2], pitch[2];
+      if (!Copy(&meta, at + CAM_META, 8) || !metas.count(meta) || !Copy(heading, meta + REL_HEADING, sizeof(heading)) ||
+          !Copy(pitch, meta + REL_PITCH, sizeof(pitch)))
+        continue;
+      if (Copy(&vt, at, 8) && vt == g_camVtable && Write(at + CAM_HEADING, heading, sizeof(heading)) && Write(at + CAM_PITCH, pitch, sizeof(pitch))) set++;
     }
   });
   return set;
@@ -244,11 +246,10 @@ bool Set(const Cam &c, bool wide) {
   uint8_t head[16];
   if (!Copy(head, c.at, sizeof(head)) || At<uintptr_t>(head, 0) != g_vtable || At<uint32_t>(head, NAME) != c.name) return false;
   float heading[2] = {wide ? -WIDE_HEADING : c.heading[0], wide ? WIDE_HEADING : c.heading[1]};
-  float pitch[2] = {wide ? std::min(c.pitch[0], WIDE_PITCH_DOWN) : c.pitch[0], wide ? std::max(c.pitch[1], WIDE_PITCH_UP) : c.pitch[1]};
-  float minMax[2] = {wide ? std::min(c.minPitch, pitch[0]) : c.minPitch, wide ? std::max(c.maxPitch, pitch[1]) : c.maxPitch};
+  float minMax[2] = {c.minPitch, c.maxPitch};
   float animHeading[2] = {wide ? -WIDE_HEADING : c.animHeading[0], wide ? WIDE_HEADING : c.animHeading[1]};
-  float animPitch[2] = {wide ? std::min(c.animPitch[0], pitch[0]) : c.animPitch[0], wide ? std::max(c.animPitch[1], pitch[1]) : c.animPitch[1]};
-  return Write(c.at + REL_HEADING, heading, sizeof(heading)) && Write(c.at + REL_PITCH, pitch, sizeof(pitch)) &&
+  float animPitch[2] = {wide ? c.pitch[0] : c.animPitch[0], wide ? c.pitch[1] : c.animPitch[1]};
+  return Write(c.at + REL_HEADING, heading, sizeof(heading)) && Write(c.at + REL_PITCH, c.pitch, sizeof(c.pitch)) &&
          Write(c.at + MIN_PITCH, minMax, sizeof(minMax)) && Write(c.at + ANIM_HEADING, animHeading, sizeof(animHeading)) &&
          Write(c.at + ANIM_PITCH, animPitch, sizeof(animPitch));
 }
@@ -257,9 +258,8 @@ void Apply(bool wide, LogFn log) {
   int set = 0;
   for (const Cam &c : g_cams) set += Set(c, wide);
   g_wide = wide;
-  const float pitch[2] = {WIDE_PITCH_DOWN, WIDE_PITCH_UP};
   log("pov look: " + std::string(wide ? "widened" : "the game's own limits") + " on " + std::to_string(set) + " of " + std::to_string(g_cams.size()) +
-      " first-person cameras" + (wide ? ": heading all round, pitch at least " + Pair(pitch) : std::string()));
+      " first-person cameras" + (wide ? ": heading all round, pitch the camera's own, in a scripted animation too" : std::string()));
   StartLive(log);
 }
 
