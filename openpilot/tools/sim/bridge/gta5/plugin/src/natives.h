@@ -348,6 +348,7 @@ inline Vector3 GET_FINAL_RENDERED_CAM_COORD() { return Invoke<Vector3>(0xA200EB1
 // the game's view in cars: 0-2 third person near to far, 4 first person
 inline void SET_FOLLOW_VEHICLE_CAM_VIEW_MODE(int mode) { Invoke(0xAC253D7842768F48, mode); }
 inline int GET_FOLLOW_VEHICLE_CAM_VIEW_MODE() { return Invoke<int>(0xA4FF579AC0E3AAAE); }
+inline BOOL IS_CINEMATIC_FIRST_PERSON_VEHICLE_INTERIOR_CAM_RENDERING() { return Invoke<BOOL>(0x4F32C0D5A90A9B40); }
 inline void HIDE_HUD_AND_RADAR_THIS_FRAME() { Invoke(0x719FF505F097FD20); }
 inline void SET_FOCUS_POS_AND_VEL(float x, float y, float z, float vx, float vy, float vz) { Invoke(0xBB7454BAFF08FE25, x, y, z, vx, vy, vz); }
 inline void CLEAR_FOCUS() { Invoke(0x31B73D1EA9F01DA2); }

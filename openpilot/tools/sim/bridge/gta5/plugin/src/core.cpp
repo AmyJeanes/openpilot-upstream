@@ -5707,7 +5707,7 @@ void HandleMessage(const Message &m, double now) {
   } else if (type == "freelook") {
     // on=0|1: the game's first-person camera in cars looks all the way round, or within the game's own limits (free_look
     // in the ini); look=lr,ud secs=s: those look control values (-1..1) faked, for tests; view=n: the game's view in cars
-    // (4 first person, 0-2 third person)
+    // (4 first person, 0-2 third person); probe=1: the player ped and car in memory and the car view, logged
     g_cfg.freeLook = MsgBool(m, "on", g_cfg.freeLook);
     if (m.count("look")) {
       g_lookTest.lr = g_lookTest.ud = 0;
@@ -5715,6 +5715,15 @@ void HandleMessage(const Message &m, double now) {
       g_lookTest.until = now + std::clamp(MsgNum(m, "secs", 1.0), 0.0, 30.0);
     }
     if (m.count("view")) SET_FOLLOW_VEHICLE_CAM_VIEW_MODE(static_cast<int>(MsgNum(m, "view", 4)));
+    if (MsgBool(m, "probe", false)) {
+      using BaseFn = uint8_t *(*)(int);
+      static auto base = reinterpret_cast<BaseFn>(GetProcAddress(GetModuleHandleW(L"ScriptHookV.dll"), "?getScriptHandleBaseAddress@@YAPEAEH@Z"));
+      char b[240];
+      snprintf(b, sizeof(b), "free look probe: ped %p, car %p, car view %d, first-person car camera %s", base ? static_cast<void *>(base(PLAYER_PED_ID())) : nullptr,
+               base && g_veh.handle ? static_cast<void *>(base(g_veh.handle)) : nullptr, GET_FOLLOW_VEHICLE_CAM_VIEW_MODE(),
+               IS_CINEMATIC_FIRST_PERSON_VEHICLE_INTERIOR_CAM_RENDERING() ? "rendering" : "not rendering");
+      Log(b);
+    }
     Log(std::string("free look ") + (g_cfg.freeLook ? "on" : "off") + (now < g_lookTest.until ? ", look input " + MsgStr(m, "look") : std::string()) +
         (m.count("view") ? ", car view " + MsgStr(m, "view") : std::string()));
   } else if (type == "pins") {

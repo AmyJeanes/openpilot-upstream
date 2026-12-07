@@ -31,6 +31,15 @@ constexpr size_t REL_HEADING = 976;     // AttachParentRelativeHeading, min and 
 constexpr size_t READ = 1024;
 constexpr uint32_t DEFAULT_POV_CAMERA = 0x3FE7388D;  // joaat("default_pov_camera")
 
+// camCinematicMountedCamera, the live camera: its metadata, and the heading limits it copies from it when it is made
+// (pitch it reads from the metadata every frame), so a camera already running is given the new ones too. Its
+// constructor's copy of them, which the camera's vtable is found from: movss xmm1, [rax+3D0h]; movss [rsi+418h], xmm1;
+// the same for +3D4h/+41Ch. A little before it: lea rax, [vtable]; mov [rsi], rax; mov [rsi+230h], rdi.
+constexpr size_t CAM_META = 0x230, CAM_HEADING = 0x418;
+constexpr uint8_t COPY_HEADING[] = {0xF3, 0x0F, 0x10, 0x88, 0xD0, 0x03, 0x00, 0x00, 0xF3, 0x0F, 0x11, 0x8E, 0x18, 0x04, 0x00, 0x00,
+                                    0xF3, 0x0F, 0x10, 0x88, 0xD4, 0x03, 0x00, 0x00, 0xF3, 0x0F, 0x11, 0x8E, 0x1C, 0x04, 0x00, 0x00};
+constexpr uint8_t SET_VTABLE[] = {0x48, 0x89, 0x06, 0x48, 0x89, 0xBE, 0x30, 0x02, 0x00, 0x00};  // after lea rax, [rip+rel32]
+
 // the widened limits; pitch is only ever widened, never narrowed
 constexpr float WIDE_HEADING = 180.0f, WIDE_PITCH_DOWN = -60.0f, WIDE_PITCH_UP = 50.0f;
 
@@ -43,8 +52,9 @@ struct Cam {
 std::thread g_scan;
 std::atomic<bool> g_stop{false}, g_done{false};
 std::vector<Cam> g_cams;  // written by the scan until g_done, then by the script thread alone
-uintptr_t g_vtable = 0, g_exeLo = 0, g_exeHi = 0;
+uintptr_t g_vtable = 0, g_camVtable = 0, g_exeLo = 0, g_exeHi = 0;
 int g_mounted = 0;
+std::thread g_live;  // gives running cameras the metadata's heading limits
 bool g_started = false, g_wide = false;
 std::string g_why;
 
@@ -130,6 +140,31 @@ std::string Pair(const float v[2]) {
   return b;
 }
 
+// the live camera's vtable, from its constructor's code (above); 0 if that is not found exactly once
+uintptr_t FindCamVtable() {
+  auto base = reinterpret_cast<const uint8_t *>(g_exeLo);
+  auto nt = reinterpret_cast<const IMAGE_NT_HEADERS *>(base + reinterpret_cast<const IMAGE_DOS_HEADER *>(base)->e_lfanew);
+  const IMAGE_SECTION_HEADER *sec = IMAGE_FIRST_SECTION(nt);
+  uintptr_t found = 0;
+  int hits = 0;
+  for (int k = 0; k < nt->FileHeader.NumberOfSections; k++, sec++) {
+    if (!(sec->Characteristics & IMAGE_SCN_MEM_EXECUTE)) continue;
+    const uint8_t *lo = base + sec->VirtualAddress, *hi = lo + sec->Misc.VirtualSize;
+    for (const uint8_t *q = lo + 0x200; q + sizeof(COPY_HEADING) <= hi; q++) {
+      if (*q != COPY_HEADING[0] || std::memcmp(q, COPY_HEADING, sizeof(COPY_HEADING))) continue;
+      hits++;
+      for (const uint8_t *r = q - 7; r > q - 0x200; r--) {
+        if (r[0] != 0x48 || r[1] != 0x8D || r[2] != 0x05 || std::memcmp(r + 7, SET_VTABLE, sizeof(SET_VTABLE))) continue;
+        int32_t rel;
+        std::memcpy(&rel, r + 3, 4);
+        found = reinterpret_cast<uintptr_t>(r + 7) + rel;
+        break;
+      }
+    }
+  }
+  return hits == 1 && found >= g_exeLo && found < g_exeHi ? found : 0;
+}
+
 // DEFAULT_POV_CAMERA by its name gives the class's vtable; every object with it is a mounted camera, and the first-person
 // ones among them are kept
 void Scan(LogFn log) {
@@ -164,8 +199,36 @@ void Scan(LogFn log) {
   }
   std::string seen;
   for (auto &[k, n] : kinds) seen += "; " + std::to_string(n) + " x " + k;
+  g_camVtable = FindCamVtable();
   log("pov look: " + std::to_string(g_cams.size()) + " first-person cameras of " + std::to_string(g_mounted) + " mounted (vtable exe+" +
-      Hex(g_vtable - g_exeLo) + ")" + def + seen);
+      Hex(g_vtable - g_exeLo) + ", the camera's " + (g_camVtable ? "exe+" + Hex(g_camVtable - g_exeLo) : std::string("not found")) + ")" + def + seen);
+}
+
+// each running camera made from one of the first-person metadata objects is given that object's heading limits as they
+// are now; the number given
+int PatchLive() {
+  if (!g_camVtable) return 0;
+  std::map<uintptr_t, bool> metas;
+  for (const Cam &c : g_cams) metas[c.at] = true;
+  int set = 0;
+  EachChunk([&](uintptr_t a, const uint8_t *b, size_t n) {
+    for (size_t i = 0; i + 8 <= n; i += 8) {
+      if (At<uintptr_t>(b, i) != g_camVtable) continue;
+      uintptr_t at = a + i, meta = 0, vt = 0;
+      float heading[2];
+      if (!Copy(&meta, at + CAM_META, 8) || !metas.count(meta) || !Copy(heading, meta + REL_HEADING, sizeof(heading))) continue;
+      if (Copy(&vt, at, 8) && vt == g_camVtable && Write(at + CAM_HEADING, heading, sizeof(heading))) set++;
+    }
+  });
+  return set;
+}
+
+void StartLive(LogFn log) {
+  if (g_live.joinable()) g_live.join();  // a change while one runs waits for it (they are rare)
+  g_live = std::thread([log] {
+    int set = PatchLive();
+    log("pov look: " + std::to_string(set) + " running first-person camera" + (set == 1 ? "" : "s") + " given the limits too");
+  });
 }
 
 // the limits written to one camera, after checking it is still the object found
@@ -186,6 +249,7 @@ void Apply(bool wide, LogFn log) {
   const float pitch[2] = {WIDE_PITCH_DOWN, WIDE_PITCH_UP};
   log("pov look: " + std::string(wide ? "widened" : "the game's own limits") + " on " + std::to_string(set) + " of " + std::to_string(g_cams.size()) +
       " first-person cameras" + (wide ? ": heading all round, pitch at least " + Pair(pitch) : std::string()));
+  StartLive(log);
 }
 
 }  // namespace
@@ -214,7 +278,12 @@ std::string State() {
 void Shutdown() {
   g_stop = true;
   if (g_scan.joinable()) g_scan.join();
-  if (g_done && g_wide) Apply(false, [](const std::string &) {});
+  if (g_live.joinable()) g_live.join();
+  g_stop = false;
+  if (g_done && g_wide) {
+    for (const Cam &c : g_cams) Set(c, false);
+    PatchLive();  // here, before the module goes
+  }
 }
 
 }  // namespace povlook
