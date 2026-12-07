@@ -97,6 +97,7 @@ struct Config {
   float wideDelay = 0.025f;  // s from the road view to the wide view; 0 is the next frame
   bool model3Chrome = false;  // the Model 3's trim: chrome, or its matte black chrome delete
   bool freeLook = true;       // the game's first-person camera in cars looks all the way round (povlook.cpp)
+  bool handsFpAim = true;     // in first person the hands pose stops while aim is held, so the game's own gesture plays
   bool sounds = true;         // the bridge's engage and disengage sounds
   float soundVolume = 0.5f;   // of their full scale
 };
@@ -478,6 +479,7 @@ void ReadConfig() {
   c.splitViews = num("split_views", 0) != 0;
   c.model3Chrome = num("model3_chrome", 0) != 0;
   c.freeLook = num("free_look", 1) != 0;
+  c.handsFpAim = num("hands_fp_aim", 1) != 0;
   c.sounds = num("sounds", 1) != 0;
   c.soundVolume = std::clamp(num("sound_volume", c.soundVolume), 0.0f, 1.0f);
   c.roadVfov = num("road_vfov", c.roadVfov);
@@ -1220,7 +1222,10 @@ void StepHandsOff(Ped ped, Vehicle v, bool driven, double now, float dt) {
   bool aiming = now < g_hands.armsBusyUntil;
   // the pose is let go for the game's own horn animation, and a little after so that tapping does not flap it
   if (v && IS_CONTROL_PRESSED(0, INPUT_VEH_HORN)) g_hands.hornUntil = now + 0.3;
-  bool on = g_hands.want && driven && v && now >= g_hands.hornUntil && !(aiming && !g_hands.scripted) && GET_PED_IN_VEHICLE_SEAT(v, -1, FALSE) == ped;
+  // in first person the game's own gesture doesn't play while a scripted animation runs, so the whole pose is let go
+  // while aim or attack is held there, and for aimHold after
+  bool fpAim = g_cfg.handsFpAim && v && GET_FOLLOW_VEHICLE_CAM_VIEW_MODE() == 4 && (held || now - g_hands.letGoAt < g_hands.aimHold);
+  bool on = g_hands.want && driven && v && now >= g_hands.hornUntil && !(aiming && !g_hands.scripted) && !fpAim && GET_PED_IN_VEHICLE_SEAT(v, -1, FALSE) == ped;
   if (on) {
     Hash model = GET_ENTITY_MODEL(v);
     on = !IS_THIS_MODEL_A_BIKE(model) && !IS_THIS_MODEL_A_QUADBIKE(model);
@@ -5955,7 +5960,7 @@ void HandleMessage(const Message &m, double now) {
       SetIndicator(side == "left" ? 1 : side == "right" ? 2 : 0);
     }
   } else if (type == "hands") {
-    // {"type": "hands", "on": 0|1, "dict": .., "clip": .., "flag": n, "ik": 0|1, "scripted": 0|1, "filter": .., "aimFilter": ..}: the driver's pose while the car is driven for them
+    // {"type": "hands", "on": 0|1, "dict": .., "clip": .., "flag": n, "ik": 0|1, "scripted": 0|1, "filter": .., "aimFilter": .., "fpAim": 0|1}: the driver's pose while the car is driven for them
     g_hands.want = MsgBool(m, "on", g_hands.want);
     if (m.count("dict")) g_hands.dict = MsgStr(m, "dict");
     if (m.count("clip")) g_hands.clip = MsgStr(m, "clip");
@@ -5966,8 +5971,9 @@ void HandleMessage(const Message &m, double now) {
     if (m.count("aimFilter")) g_hands.aimFilter = MsgStr(m, "aimFilter");
     g_hands.aimHold = static_cast<float>(MsgNum(m, "aimHold", g_hands.aimHold));
     g_hands.say = MsgBool(m, "say", g_hands.say);
+    g_cfg.handsFpAim = MsgBool(m, "fpAim", g_cfg.handsFpAim);
     Log("hands " + std::string(g_hands.want ? "off the wheel: " : "left alone: ") + g_hands.dict + " / " + g_hands.clip + ", flag " + std::to_string(g_hands.flag) +
-        ", arm ik " + (g_hands.armIk ? "on" : "off") + (g_hands.scripted ? ", masks " + g_hands.filter + " kept, " + g_hands.aimFilter + " let go while aiming and " + Num(g_hands.aimHold) + " s after" : std::string(", whole upper body")));
+        ", arm ik " + (g_hands.armIk ? "on" : "off") + (g_cfg.handsFpAim ? ", let go while aiming in first person" : "") + (g_hands.scripted ? ", masks " + g_hands.filter + " kept, " + g_hands.aimFilter + " let go while aiming and " + Num(g_hands.aimHold) + " s after" : std::string(", whole upper body")));
   } else if (type == "gates") {
     SetGates(MsgStr(m, "list"));
     Log("gates: " + std::to_string(g_gates.list.size()) + " places watched");
