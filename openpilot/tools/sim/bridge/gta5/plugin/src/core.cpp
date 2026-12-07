@@ -5722,7 +5722,8 @@ void HandleMessage(const Message &m, double now) {
       snprintf(b, sizeof(b), "free look probe: ped %p, car %p, car view %d, first-person car camera %s", base ? static_cast<void *>(base(PLAYER_PED_ID())) : nullptr,
                base && g_veh.handle ? static_cast<void *>(base(g_veh.handle)) : nullptr, GET_FOLLOW_VEHICLE_CAM_VIEW_MODE(),
                IS_CINEMATIC_FIRST_PERSON_VEHICLE_INTERIOR_CAM_RENDERING() ? "rendering" : "not rendering");
-      Log(b);
+      Log(b + std::string(", hands ") + (g_hands.playing ? "playing" : "not playing") + ", driven " + (g_ctl.wasLive || g_ai.on ? "yes" : "no"));
+      povlook::ProbeCameras(Log);
     }
     Log(std::string("free look ") + (g_cfg.freeLook ? "on" : "off") + (now < g_lookTest.until ? ", look input " + MsgStr(m, "look") : std::string()) +
         (m.count("view") ? ", car view " + MsgStr(m, "view") : std::string()));

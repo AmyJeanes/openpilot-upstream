@@ -12,6 +12,8 @@ namespace povlook {
 void Step(bool wide, std::function<void(const std::string &)> log);
 // as JSON: what was found and whether the limits are widened
 std::string State();
+// logs each running first-person camera's state (its limit blends and copies), on a thread of its own
+void ProbeCameras(std::function<void(const std::string &)> log);
 // puts the game's own limits back and stops the search, before this module unloads
 void Shutdown();
 

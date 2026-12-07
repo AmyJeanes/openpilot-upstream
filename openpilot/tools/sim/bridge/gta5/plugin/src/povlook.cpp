@@ -28,6 +28,9 @@ constexpr size_t FLAGS = 928;           // 8 bools, IsBehindVehicleGlass to Shou
 constexpr size_t HEAD_INVISIBLE = 931;  // ShouldMakeFollowPedHeadInvisible: a first-person camera
 constexpr size_t REL_PITCH = 936;       // AttachParentRelativePitch, min and max (deg)
 constexpr size_t REL_HEADING = 976;     // AttachParentRelativeHeading, min and max (deg)
+// ...ForScriptedVehAnim: the limits the camera blends to while the ped plays a scripted animation (task 0x86), as the
+// hands pose is while the car is driven for the player; read every frame (DEFAULT_POV_CAMERA: heading -20..20, pitch to 5)
+constexpr size_t ANIM_PITCH = 960, ANIM_HEADING = 1008;
 constexpr size_t READ = 1024;
 constexpr uint32_t DEFAULT_POV_CAMERA = 0x3FE7388D;  // joaat("default_pov_camera")
 
@@ -46,7 +49,7 @@ constexpr float WIDE_HEADING = 180.0f, WIDE_PITCH_DOWN = -60.0f, WIDE_PITCH_UP =
 struct Cam {
   uintptr_t at = 0;
   uint32_t name = 0;
-  float pitch[2], heading[2], minPitch, maxPitch;  // the game's own
+  float pitch[2], heading[2], minPitch, maxPitch, animPitch[2], animHeading[2];  // the game's own
 };
 
 std::thread g_scan;
@@ -55,6 +58,7 @@ std::vector<Cam> g_cams;  // written by the scan until g_done, then by the scrip
 uintptr_t g_vtable = 0, g_camVtable = 0, g_exeLo = 0, g_exeHi = 0;
 int g_mounted = 0;
 std::thread g_live;  // gives running cameras the metadata's heading limits
+std::thread g_probe;
 bool g_started = false, g_wide = false;
 std::string g_why;
 
@@ -105,7 +109,8 @@ bool Fits(const uint8_t *b) {
   if (!(fov > 5.0f && fov < 130.0f) || !(lo >= -90.0f && lo <= hi && hi <= 90.0f)) return false;
   for (size_t i = FLAGS; i < FLAGS + 8; i++)
     if (b[i] > 1) return false;
-  return Range(b, REL_PITCH, -180.0f, 180.0f) && Range(b, REL_HEADING, -180.0f, 180.0f);
+  return Range(b, REL_PITCH, -180.0f, 180.0f) && Range(b, REL_HEADING, -180.0f, 180.0f) && Range(b, ANIM_PITCH, -180.0f, 180.0f) &&
+         Range(b, ANIM_HEADING, -180.0f, 180.0f);
 }
 
 // each committed private read-write region of the game's, in 1 MB chunks
@@ -188,14 +193,17 @@ void Scan(LogFn log) {
       if (!obj[HEAD_INVISIBLE]) continue;
       const uint8_t *o = obj.data();
       g_cams.push_back({a + i, At<uint32_t>(o, NAME), {At<float>(o, REL_PITCH), At<float>(o, REL_PITCH + 4)},
-                        {At<float>(o, REL_HEADING), At<float>(o, REL_HEADING + 4)}, At<float>(o, MIN_PITCH), At<float>(o, MAX_PITCH)});
+                        {At<float>(o, REL_HEADING), At<float>(o, REL_HEADING + 4)}, At<float>(o, MIN_PITCH), At<float>(o, MAX_PITCH),
+                        {At<float>(o, ANIM_PITCH), At<float>(o, ANIM_PITCH + 4)}, {At<float>(o, ANIM_HEADING), At<float>(o, ANIM_HEADING + 4)}});
     }
   });
   std::map<std::string, int> kinds;
   std::string def;
   for (const Cam &c : g_cams) {
     kinds["heading " + Pair(c.heading) + " pitch " + Pair(c.pitch)]++;
-    if (c.name == DEFAULT_POV_CAMERA) def = ", DEFAULT_POV_CAMERA heading " + Pair(c.heading) + " pitch " + Pair(c.pitch);
+    if (c.name == DEFAULT_POV_CAMERA)
+      def = ", DEFAULT_POV_CAMERA heading " + Pair(c.heading) + " pitch " + Pair(c.pitch) + ", in a scripted animation heading " + Pair(c.animHeading) +
+            " pitch " + Pair(c.animPitch);
   }
   std::string seen;
   for (auto &[k, n] : kinds) seen += "; " + std::to_string(n) + " x " + k;
@@ -238,8 +246,11 @@ bool Set(const Cam &c, bool wide) {
   float heading[2] = {wide ? -WIDE_HEADING : c.heading[0], wide ? WIDE_HEADING : c.heading[1]};
   float pitch[2] = {wide ? std::min(c.pitch[0], WIDE_PITCH_DOWN) : c.pitch[0], wide ? std::max(c.pitch[1], WIDE_PITCH_UP) : c.pitch[1]};
   float minMax[2] = {wide ? std::min(c.minPitch, pitch[0]) : c.minPitch, wide ? std::max(c.maxPitch, pitch[1]) : c.maxPitch};
+  float animHeading[2] = {wide ? -WIDE_HEADING : c.animHeading[0], wide ? WIDE_HEADING : c.animHeading[1]};
+  float animPitch[2] = {wide ? std::min(c.animPitch[0], pitch[0]) : c.animPitch[0], wide ? std::max(c.animPitch[1], pitch[1]) : c.animPitch[1]};
   return Write(c.at + REL_HEADING, heading, sizeof(heading)) && Write(c.at + REL_PITCH, pitch, sizeof(pitch)) &&
-         Write(c.at + MIN_PITCH, minMax, sizeof(minMax));
+         Write(c.at + MIN_PITCH, minMax, sizeof(minMax)) && Write(c.at + ANIM_HEADING, animHeading, sizeof(animHeading)) &&
+         Write(c.at + ANIM_PITCH, animPitch, sizeof(animPitch));
 }
 
 void Apply(bool wide, LogFn log) {
@@ -275,10 +286,39 @@ std::string State() {
          (g_wide ? "true" : "false") + (g_why.empty() ? std::string() : ",\"why\":\"" + g_why + "\"") + "}";
 }
 
+void ProbeCameras(LogFn log) {
+  if (!g_done || !g_camVtable) return log("pov look probe: not ready");
+  if (g_probe.joinable()) g_probe.join();
+  g_probe = std::thread([log] {
+    int n = 0;
+    EachChunk([&](uintptr_t a, const uint8_t *b, size_t len) {
+      for (size_t i = 0; i + 8 <= len && n < 8; i += 8) {
+        if (At<uintptr_t>(b, i) != g_camVtable) continue;
+        std::vector<uint8_t> o(0x500);
+        if (!Copy(o.data(), a + i, o.size())) continue;
+        uintptr_t meta = At<uintptr_t>(o.data(), CAM_META);
+        uint32_t name = 0;
+        Copy(&name, meta + NAME, 4);
+        char line[1400];
+        int k = snprintf(line, sizeof(line), "pov look probe: camera %llx meta %llx name %08x; +2a0:", static_cast<unsigned long long>(a + i),
+                         static_cast<unsigned long long>(meta), name);
+        for (size_t off = 0x2a0; off < 0x2d0; off += 4) k += snprintf(line + k, sizeof(line) - k, " %g", At<float>(o.data(), off));
+        k += snprintf(line + k, sizeof(line) - k, "; +400:");
+        for (size_t off = 0x400; off < 0x470; off += 4) k += snprintf(line + k, sizeof(line) - k, " %g", At<float>(o.data(), off));
+        snprintf(line + k, sizeof(line) - k, "; flags +4f8: %02x %02x %02x", o[0x4f8], o[0x4f9], o[0x4fa]);
+        log(line);
+        n++;
+      }
+    });
+    log("pov look probe: " + std::to_string(n) + " cameras");
+  });
+}
+
 void Shutdown() {
   g_stop = true;
   if (g_scan.joinable()) g_scan.join();
   if (g_live.joinable()) g_live.join();
+  if (g_probe.joinable()) g_probe.join();
   g_stop = false;
   if (g_done && g_wide) {
     for (const Cam &c : g_cams) Set(c, false);

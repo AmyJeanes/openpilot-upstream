@@ -37,7 +37,8 @@
                                                 the game's first-person camera in cars looks all the way round (on, as
                                                 free_look in the ini) or within the game's own limits; look= fakes the look
                                                 controls (-1..1), view= the game's view in cars (4 first person, 0-2 third);
-                                                probe=1 logs the player ped and car in memory and the car view
+                                                probe=1 logs the player ped and car in memory, the car view, and each
+                                                running first-person camera's limit blends
   gta5_cmd.py ai on speed=12 style=1076369579   the game's AI drives the car: to the map's waypoint, else wandering
   gta5_cmd.py ai x=100 y=-200 z=30              ... to a point; ai off gives the car back
   gta5_cmd.py expert on speed=12                expert mode (gta5_expert.py; the bridge runs with GTA5_EXPERT=1, or the
