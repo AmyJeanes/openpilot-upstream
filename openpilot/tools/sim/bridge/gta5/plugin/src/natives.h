@@ -345,14 +345,9 @@ inline void HARD_ATTACH_CAM_TO_ENTITY(Cam c, Entity e, float xr, float yr, float
 inline void SET_CAM_COORD(Cam c, float x, float y, float z) { Invoke(0x4D41783FB745E42E, c, x, y, z); }
 inline void SET_CAM_ROT(Cam c, float x, float y, float z, int order) { Invoke(0x85973643155D0B07, c, x, y, z, order); }
 inline Vector3 GET_FINAL_RENDERED_CAM_COORD() { return Invoke<Vector3>(0xA200EB1EE790F448); }
-inline Vector3 GET_FINAL_RENDERED_CAM_ROT(int order) { return Invoke<Vector3>(0x5B4E4C817FCC2DFB, order); }
-inline float GET_FINAL_RENDERED_CAM_FOV() { return Invoke<float>(0x80EC114669DAEFF4); }
-inline BOOL IS_CINEMATIC_FIRST_PERSON_VEHICLE_INTERIOR_CAM_RENDERING() { return Invoke<BOOL>(0x4F32C0D5A90A9B40); }
-// the view mode (4 first person) of a context (1 in a car, 2 on a bike, ...), the active one by the second
-inline int GET_CAM_VIEW_MODE_FOR_CONTEXT(int context) { return Invoke<int>(0xEE778F8C7E1142E2, context); }
-inline int GET_CAM_ACTIVE_VIEW_MODE_CONTEXT() { return Invoke<int>(0x19CAFA3C87F7C2FF); }
+// the game's view in cars: 0-2 third person near to far, 4 first person
 inline void SET_FOLLOW_VEHICLE_CAM_VIEW_MODE(int mode) { Invoke(0xAC253D7842768F48, mode); }
-inline void SET_SCRIPTED_CAMERA_IS_FIRST_PERSON_THIS_FRAME(BOOL on) { Invoke(0x469F2ECDEC046337, on); }
+inline int GET_FOLLOW_VEHICLE_CAM_VIEW_MODE() { return Invoke<int>(0xA4FF579AC0E3AAAE); }
 inline void HIDE_HUD_AND_RADAR_THIS_FRAME() { Invoke(0x719FF505F097FD20); }
 inline void SET_FOCUS_POS_AND_VEL(float x, float y, float z, float vx, float vy, float vz) { Invoke(0xBB7454BAFF08FE25, x, y, z, vx, vy, vz); }
 inline void CLEAR_FOCUS() { Invoke(0x31B73D1EA9F01DA2); }
@@ -429,8 +424,6 @@ enum Input {
   INPUT_VEH_BRAKE = 72,
   INPUT_VEH_EXIT = 75,
   INPUT_VEH_HANDBRAKE = 76,
-  INPUT_VEH_LOOK_BEHIND = 79,
-  INPUT_VEH_CIN_CAM = 80,
   INPUT_VEH_HORN = 86,
   INPUT_FRONTEND_PAUSE = 199,
   INPUT_FRONTEND_PAUSE_ALTERNATE = 200,

@@ -28,6 +28,7 @@
 #include "natives.h"
 #include "net.h"
 #include "ortho.h"
+#include "povlook.h"
 #include "present_hook.h"
 #include "script_hook.h"
 
@@ -95,7 +96,7 @@ struct Config {
   float roadVfov = 30.0f, wideVfov = 116.0f;
   float wideDelay = 0.025f;  // s from the road view to the wide view; 0 is the next frame
   bool model3Chrome = false;  // the Model 3's trim: chrome, or its matte black chrome delete
-  bool freeLook = true;       // in the first-person view of a car driven for the player, the mouse looks all the way round
+  bool freeLook = true;       // the game's first-person camera in cars looks all the way round (povlook.cpp)
   bool sounds = true;         // the bridge's engage and disengage sounds
   float soundVolume = 0.5f;   // of their full scale
 };
@@ -596,24 +597,6 @@ struct TopCam {
   Cam cam = 0;
 } g_top;
 
-// Free look: the game's own first-person camera in a car turns only so far, so while the car is driven for the player the
-// mouse turns a camera of ours instead, all the way round, at the eye point the game's camera last had in the car. Once
-// the mouse is still for LOOK_SETTLE_S the view eases back to where the game's camera rests and hands back to it. It is
-// the player's camera, as the top camera is: never on openpilot's frames.
-struct FreeLook {
-  Cam cam = 0;         // while it has the view
-  bool shown = false;  // the active camera
-  Vehicle veh = 0;     // the car the eye point is in
-  bool eye = false;    // the game's first-person camera has been seen in that car
-  float ex = 0, ey = 0, ez = 0, fov = 50;  // its place in the car's frame (m) and field of view
-  float eyeYaw = 0, eyePitch = 0;          // its direction to the car as last seen (deg, yaw to the left)
-  float restYaw = 0, restPitch = 0;        // and where it settles with the mouse still
-  float yaw = 0, pitch = 0;                // ours
-  double movedAt = -100;                   // the mouse last moved the view
-  float inYaw = 0, inPitch = 0;            // synthetic look (deg/s) until inputUntil, for tests
-  double inputUntil = 0;
-} g_look;
-
 // Picks the frames to render the openpilot camera in, and returns the view the frame being drawn shows (a HOOK_ view), or
 // -1 for the player's camera. Interleaved, that's one frame at each 20 Hz capture time, or with split views a road view
 // then a wide view half a period later, so the player's frames are evenly spaced; the rest are the player's camera.
@@ -681,9 +664,8 @@ int UpdateCameraFrame(double now, float dt, bool split) {
       g_statsT = now;
     }
   }
-  if (view >= 0 && (view != g_activeView || g_top.shown || g_look.shown)) {
+  if (view >= 0 && (view != g_activeView || g_top.shown)) {
     if (g_top.shown) SET_CAM_ACTIVE(g_top.cam, FALSE), g_top.shown = false;
-    if (g_look.shown) SET_CAM_ACTIVE(g_look.cam, FALSE), g_look.shown = false;
     SET_CAM_ACTIVE(g_cams[g_activeView], FALSE);
     SET_CAM_ACTIVE(g_cams[view], TRUE);
     g_activeView = view;
@@ -691,12 +673,8 @@ int UpdateCameraFrame(double now, float dt, bool split) {
     SET_CAM_ACTIVE(g_cams[g_activeView], FALSE);
     SET_CAM_ACTIVE(g_top.cam, TRUE);
     g_top.shown = true;
-  } else if (view < 0 && !g_top.cam && g_look.cam && !g_look.shown) {
-    SET_CAM_ACTIVE(g_cams[g_activeView], FALSE);
-    SET_CAM_ACTIVE(g_look.cam, TRUE);
-    g_look.shown = true;
   }
-  RenderCamera(view >= 0 || g_top.cam != 0 || g_look.cam != 0);
+  RenderCamera(view >= 0 || g_top.cam != 0);
   g_frameViews = (g_frameViews << 4) | uint64_t(view + 1);
   return int((g_frameViews >> (4 * g_cfg.interleaveLag)) & 0xF) - 1;
 }
@@ -802,7 +780,6 @@ std::string TopCamState() {
 void ReleaseCamera() {
   if (!g_cam) return;
   if (g_top.shown) SET_CAM_ACTIVE(g_top.cam, FALSE), g_top.shown = false;
-  if (g_look.shown) SET_CAM_ACTIVE(g_look.cam, FALSE), g_look.shown = false;  // shown again alone on its next update
   RENDER_SCRIPT_CAMS(FALSE, FALSE, 0, TRUE, FALSE, 0);
   g_rendering = false;
   for (Cam &c : g_cams) {
@@ -4495,96 +4472,11 @@ void UpdateFreeCam(double now, float dt) {
   }
 }
 
-constexpr double LOOK_SETTLE_S = 1.0;  // the mouse still this long, the view eases back
-constexpr float LOOK_EASE_S = 0.3f;     // the time constant it eases back with
-constexpr float LOOK_REST_S = 2.0f;     // and of the average of where the game's camera rests
-
-void ReleaseLook() {
-  if (!g_look.cam) return;
-  if (g_look.shown) {
-    SET_CAM_ACTIVE(g_look.cam, FALSE);
-    if (g_cam) SET_CAM_ACTIVE(g_cams[g_activeView], TRUE);
-    else if (!g_top.cam && !g_free.on) RENDER_SCRIPT_CAMS(FALSE, FALSE, 0, TRUE, FALSE, 0), g_rendering = false;
-  }
-  if (DOES_CAM_EXIST(g_look.cam)) DESTROY_CAM(g_look.cam, FALSE);
-  g_look.cam = 0, g_look.shown = false;
-  Log("free look: handed back at yaw " + Num(g_look.yaw) + " pitch " + Num(g_look.pitch));
-}
-
-// the game's first-person camera as it rendered last frame, in the car's frame: x right, y forward, z up
-void TakeEye(Vehicle v, double now, float dt) {
-  Vector3 p = GET_FINAL_RENDERED_CAM_COORD(), r = GET_FINAL_RENDERED_CAM_ROT(2);
-  float h = r.z * DEG, t = r.x * DEG;
-  Vector3 a = GET_OFFSET_FROM_ENTITY_GIVEN_WORLD_COORDS(v, p.x, p.y, p.z);
-  Vector3 b = GET_OFFSET_FROM_ENTITY_GIVEN_WORLD_COORDS(v, p.x - std::sin(h) * std::cos(t), p.y + std::cos(h) * std::cos(t), p.z + std::sin(t));
-  float yaw = std::atan2(a.x - b.x, b.y - a.y) / DEG, pitch = std::asin(std::clamp(b.z - a.z, -1.0f, 1.0f)) / DEG;
-  if (!g_look.eye) g_look.restYaw = yaw, g_look.restPitch = pitch;
-  g_look.ex = a.x, g_look.ey = a.y, g_look.ez = a.z, g_look.fov = GET_FINAL_RENDERED_CAM_FOV();
-  g_look.eyeYaw = yaw, g_look.eyePitch = pitch, g_look.eye = true;
-  if (now - g_look.movedAt > 2 * LOOK_SETTLE_S) {
-    float k = std::min(1.0f, dt / LOOK_REST_S);
-    g_look.restYaw = WrapDeg(g_look.restYaw + k * WrapDeg(yaw - g_look.restYaw));
-    g_look.restPitch += k * (pitch - g_look.restPitch);
-  }
-}
-
-void UpdateFreeLook(Ped ped, Vehicle v, bool driven, double now, float dt) {
-  if (v != g_look.veh) ReleaseLook(), g_look.eye = false, g_look.veh = v;
-  if (!v) return;
-  bool firstPerson = GET_CAM_VIEW_MODE_FOR_CONTEXT(GET_CAM_ACTIVE_VIEW_MODE_CONTEXT()) == 4;
-  // the frame just drawn was the game's own first-person camera (with openpilot's interleaved, a player's frame)
-  bool gameEye = firstPerson && !g_rendering && IS_CINEMATIC_FIRST_PERSON_VEHICLE_INTERIOR_CAM_RENDERING();
-  float lr = 0, ud = 0;  // read whether or not they are disabled
-  if (!IS_PAUSE_MENU_ACTIVE() && !g_typing) lr = GET_DISABLED_CONTROL_NORMAL(0, INPUT_LOOK_LR), ud = GET_DISABLED_CONTROL_NORMAL(0, INPUT_LOOK_UD);
-  bool test = now < g_look.inputUntil, moved = lr != 0 || ud != 0 || test;
-  if (moved) g_look.movedAt = now;
-  if (!g_look.cam && gameEye) TakeEye(v, now, dt);
-  // the game's look behind, cinematic camera and drive-by aiming take the view back at once, as do the other script
-  // cameras, and openpilot's when it has every frame
-  bool can = g_cfg.freeLook && firstPerson && driven && g_look.eye && GET_PED_IN_VEHICLE_SEAT(v, -1, FALSE) == ped && !g_free.on && !g_top.on &&
-             !g_top.cam && !(g_cam && !g_cfg.interleave) && !IS_CONTROL_PRESSED(0, INPUT_VEH_LOOK_BEHIND) &&
-             !IS_CONTROL_PRESSED(0, INPUT_VEH_CIN_CAM) && !IS_CONTROL_PRESSED(0, INPUT_VEH_AIM) && !IS_CONTROL_PRESSED(0, INPUT_VEH_ATTACK);
-  if (!can) return ReleaseLook();
-
-  if (!g_look.cam) {
-    if (!moved) return;
-    g_look.cam = CREATE_CAM("DEFAULT_SCRIPTED_CAMERA", FALSE);
-    SET_CAM_NEAR_CLIP(g_look.cam, 0.05f);
-    SET_CAM_MOTION_BLUR_STRENGTH(g_look.cam, 0.0f);
-    SET_CAM_FOV(g_look.cam, g_look.fov);
-    g_look.yaw = g_look.eyeYaw, g_look.pitch = g_look.eyePitch, g_look.shown = false;
-    Log("free look: taken at yaw " + Num(g_look.yaw) + " pitch " + Num(g_look.pitch) + ", eye [" + Num(g_look.ex) + "," + Num(g_look.ey) + "," +
-        Num(g_look.ez) + "], fov " + Num(g_look.fov) + ", rest " + Num(g_look.restYaw) + "," + Num(g_look.restPitch));
-  }
-  // the game's camera is left at rest meanwhile, ready to take back
-  DISABLE_CONTROL_ACTION(0, INPUT_LOOK_LR, TRUE);
-  DISABLE_CONTROL_ACTION(0, INPUT_LOOK_UD, TRUE);
-  // the mouse's value is its movement this frame; a stick's is a rate
-  float look = IS_USING_KEYBOARD_AND_MOUSE(0) ? g_free.sens : 120.0f * dt;
-  g_look.yaw -= lr * look, g_look.pitch -= ud * look;
-  if (test) g_look.yaw += g_look.inYaw * dt, g_look.pitch += g_look.inPitch * dt;
-  g_look.yaw = WrapDeg(g_look.yaw), g_look.pitch = std::clamp(g_look.pitch, -80.0f, 80.0f);
-  if (now - g_look.movedAt > LOOK_SETTLE_S) {
-    float dyaw = WrapDeg(g_look.restYaw - g_look.yaw), dpitch = g_look.restPitch - g_look.pitch;
-    if (std::fabs(dyaw) < 0.5f && std::fabs(dpitch) < 0.5f) return ReleaseLook();
-    float k = 1.0f - std::exp(-dt / LOOK_EASE_S);
-    g_look.yaw = WrapDeg(g_look.yaw + k * dyaw), g_look.pitch += k * dpitch;
-  }
-  // fixed to the car, so it rides the bumps with it
-  HARD_ATTACH_CAM_TO_ENTITY(g_look.cam, v, g_look.pitch, 0.0f, g_look.yaw, g_look.ex, g_look.ey, g_look.ez, TRUE);
-  if (!g_cam && (!g_look.shown || !g_rendering)) {
-    SET_CAM_ACTIVE(g_look.cam, TRUE);
-    RENDER_SCRIPT_CAMS(TRUE, FALSE, 0, TRUE, FALSE, 0);
-    g_rendering = true, g_look.shown = true;
-  }
-}
-
-std::string FreeLookState() {
-  return "\"freelook\":{\"on\":" + std::string(g_cfg.freeLook ? "true" : "false") + ",\"looking\":" + (g_look.cam ? "true" : "false") +
-         ",\"shown\":" + (g_look.shown ? "true" : "false") + ",\"yaw\":" + Num(g_look.yaw) + ",\"pitch\":" + Num(g_look.pitch) +
-         ",\"eye\":" + (g_look.eye ? "[" + Num(g_look.ex) + "," + Num(g_look.ey) + "," + Num(g_look.ez) + "]" : std::string("null")) + ",\"eyeYaw\":" + Num(g_look.eyeYaw) +
-         ",\"eyePitch\":" + Num(g_look.eyePitch) + ",\"rest\":[" + Num(g_look.restYaw) + "," + Num(g_look.restPitch) + "],\"fov\":" + Num(g_look.fov) + "}";
-}
+// look input faked for tests (freelook command): the look controls' values, -1..1, until then
+struct LookTest {
+  float lr = 0, ud = 0;
+  double until = 0;
+} g_lookTest;
 
 std::string FreeCamState() {
   return "\"freecam\":{\"on\":true,\"x\":" + Num(g_free.x) + ",\"y\":" + Num(g_free.y) + ",\"z\":" + Num(g_free.z) + ",\"heading\":" +
@@ -4921,7 +4813,7 @@ void Publish(double now, bool inVehicle) {
     if (LeadTruth(ahead, left, speed)) s << ",\"lead\":{\"ahead\":" << Num(ahead) << ",\"left\":" << Num(left) << ",\"v\":" << Num(speed) << "}";
   }
   if (g_free.on) s << "," << FreeCamState();
-  s << "," << FreeLookState();
+  s << ",\"povLook\":" << povlook::State();
   std::string witness = Witness(now), lights = LightsState(now);
   RecordLights(now, lights, witness);
   s << "," << WorldState(now) << "," << DensityState() << "," << ShadowsState() << "," << ClockState(now) << "," << witness << "," << lights << "," << GatesState(now)
@@ -5813,17 +5705,18 @@ void HandleMessage(const Message &m, double now) {
           (now < g_free.inputUntil ? ", input " + MsgStr(m, "fly") + " look " + MsgStr(m, "look") : std::string()));
     }
   } else if (type == "freelook") {
-    // on=0|1: free look in the first-person view of a car driven for the player (free_look in the ini); look=yaw,pitch
-    // secs=s: synthetic input (deg/s) as the mouse gives it, for tests; view=n: the game's view in cars (4 first person,
-    // 0-2 third person)
+    // on=0|1: the game's first-person camera in cars looks all the way round, or within the game's own limits (free_look
+    // in the ini); look=lr,ud secs=s: those look control values (-1..1) faked, for tests; view=n: the game's view in cars
+    // (4 first person, 0-2 third person)
     g_cfg.freeLook = MsgBool(m, "on", g_cfg.freeLook);
-    if (m.count("view")) SET_FOLLOW_VEHICLE_CAM_VIEW_MODE(static_cast<int>(MsgNum(m, "view", 4)));
     if (m.count("look")) {
-      g_look.inYaw = g_look.inPitch = 0;
-      sscanf_s(MsgStr(m, "look").c_str(), "%f,%f", &g_look.inYaw, &g_look.inPitch);
-      g_look.inputUntil = now + std::clamp(MsgNum(m, "secs", 1.0), 0.0, 30.0);
+      g_lookTest.lr = g_lookTest.ud = 0;
+      sscanf_s(MsgStr(m, "look").c_str(), "%f,%f", &g_lookTest.lr, &g_lookTest.ud);
+      g_lookTest.until = now + std::clamp(MsgNum(m, "secs", 1.0), 0.0, 30.0);
     }
-    Log(std::string("free look ") + (g_cfg.freeLook ? "on" : "off") + (now < g_look.inputUntil ? ", input look " + MsgStr(m, "look") : std::string()));
+    if (m.count("view")) SET_FOLLOW_VEHICLE_CAM_VIEW_MODE(static_cast<int>(MsgNum(m, "view", 4)));
+    Log(std::string("free look ") + (g_cfg.freeLook ? "on" : "off") + (now < g_lookTest.until ? ", look input " + MsgStr(m, "look") : std::string()) +
+        (m.count("view") ? ", car view " + MsgStr(m, "view") : std::string()));
   } else if (type == "pins") {
     // p: "x,y;x,y;..." (empty clears), height: the vertical lines' length (m)
     g_pins.clear();
@@ -6319,11 +6212,11 @@ extern "C" __declspec(dllexport) void CoreTick() {
   script_hook::SetOverride(g_cam != 0);
   UpdateTopCam(v);
   UpdateFreeCam(now, dt);
-  UpdateFreeLook(ped, v, g_ctl.wasLive || g_ai.on, now, dt);
+  povlook::Step(g_cfg.freeLook, Log);
+  if (now < g_lookTest.until) SET_CONTROL_VALUE_NEXT_FRAME(0, INPUT_LOOK_LR, g_lookTest.lr), SET_CONTROL_VALUE_NEXT_FRAME(0, INPUT_LOOK_UD, g_lookTest.ud);
   UpdateWaterProbe(now);
   UpdateCalmWater();
   int view = g_cam ? UpdateCameraFrame(now, dt, hooked && g_cfg.splitViews) : -1;
-  if (g_look.shown) SET_SCRIPTED_CAMERA_IS_FIRST_PERSON_THIS_FRAME(TRUE);  // the player's body drawn as from its own eyes
   if (view < 0 && g_top.on && !g_top.hud) HIDE_HUD_AND_RADAR_THIS_FRAME();
   StepShot(now);
   if (view < 0 && g_shot.on && g_shot.hud) HIDE_HUD_AND_RADAR_THIS_FRAME(), HIDE_HELP_TEXT_THIS_FRAME(), THEFEED_HIDE_THIS_FRAME();
@@ -6449,9 +6342,9 @@ extern "C" __declspec(dllexport) void CoreShutdown() {
   FreeCamOff(QpcSeconds(), true);
   if (g_free.restoring) FREEZE_ENTITY_POSITION(g_free.restoring, FALSE);
   g_top.on = false;
-  ReleaseLook();
   ReleaseTopCam();
   ReleaseCamera();
+  povlook::Shutdown();
   RemoveLead();
   PlaySoundW(nullptr, nullptr, 0);  // its memory goes with this core
   if (g_noTraffic) TrafficSources(true);  // a reloaded core starts with traffic on
