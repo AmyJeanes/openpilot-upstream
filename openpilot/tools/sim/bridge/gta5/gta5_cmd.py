@@ -33,6 +33,11 @@
                                                 the player held hidden and frozen above it and put back after; day=1 midday
                                                 and clear meanwhile; fly=f,r,u look=yaw,pitch secs=2 fakes the input;
                                                 freecam on=0 ends it
+  gta5_cmd.py freelook on=0|1 [look=yaw,pitch secs=2] [view=4]
+                                                in the first-person view of a car driven for the player, the mouse looks all
+                                                the way round, easing back forward a second after it stops (free_look in the
+                                                ini); look= fakes the mouse (deg/s); view= the game's view in cars
+                                                (4 first person, 0-2 third person)
   gta5_cmd.py ai on speed=12 style=1076369579   the game's AI drives the car: to the map's waypoint, else wandering
   gta5_cmd.py ai x=100 y=-200 z=30              ... to a point; ai off gives the car back
   gta5_cmd.py expert on speed=12                expert mode (gta5_expert.py; the bridge runs with GTA5_EXPERT=1, or the
