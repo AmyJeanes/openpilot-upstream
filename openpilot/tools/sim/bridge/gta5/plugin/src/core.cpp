@@ -97,7 +97,7 @@ struct Config {
   float wideDelay = 0.025f;  // s from the road view to the wide view; 0 is the next frame
   bool model3Chrome = false;  // the Model 3's trim: chrome, or its matte black chrome delete
   bool freeLook = true;       // the game's first-person camera in cars looks all the way round (povlook.cpp)
-  bool handsFpAim = true;     // in first person, unarmed, aiming frees the hands pose's left arm (the gesture's hand there)
+  bool handsFpAim = true;     // in first person, unarmed, aiming lets go of the whole hands pose (the gesture's hand is the left)
   bool sounds = true;         // the bridge's engage and disengage sounds
   float soundVolume = 0.5f;   // of their full scale
 };
@@ -1202,15 +1202,16 @@ struct HandsOff {
   // game's own; otherwise the whole upper body by TASK_PLAY_ANIM, which has no mask and is stopped while aiming
   bool scripted = true;
   std::string dict = "veh@std@ps@base", clip = "sit";
-  // one animation in two slots, an arm each: one is weighted out while aiming or firing, the right (the weapon's hand,
-  // and the unarmed gesture's in third person) or, in first person with no weapon, the left, which makes the gesture
-  // there. Starting the animation anew for that would send the other arm to the wheel and back.
+  // one animation in two slots, an arm each: the right one is weighted out while aiming or firing (the weapon's hand,
+  // and the unarmed gesture's in third person), so the left stays; starting the animation anew for that would send the
+  // left arm to the wheel and back. In first person with no weapon the gesture is the left hand's, and weighting out
+  // the left slot (priority 0) does not free that arm in the game, so the whole pose is let go there instead.
   std::string filter = "BONEMASK_ARMONLY_L", aimFilter = "BONEMASK_ARMONLY_R";
   int flag = 49;
   std::string onDict, onClip, onFilter;  // what is playing, to stop or change that one
   Ped ped = 0;
   double armsBusyUntil = 0, nextPlay = 0, hornUntil = 0;
-  float left = 1, right = 1;  // each arm's weight in the pose
+  float right = 1;  // the right arm's weight in the pose
   bool say = false;  // log what the pose does as aiming comes and goes
   int seen = -1;  // whether IS_ENTITY_PLAYING_ANIM answers for the pose: not known, no, yes
   float aimHold = 0.3f;
@@ -1223,7 +1224,10 @@ void StepHandsOff(Ped ped, Vehicle v, bool driven, double now, float dt) {
   bool aiming = now < g_hands.armsBusyUntil;
   // the pose is let go for the game's own horn animation, and a little after so that tapping does not flap it
   if (v && IS_CONTROL_PRESSED(0, INPUT_VEH_HORN)) g_hands.hornUntil = now + 0.3;
-  bool on = g_hands.want && driven && v && now >= g_hands.hornUntil && !(aiming && !g_hands.scripted) && GET_PED_IN_VEHICLE_SEAT(v, -1, FALSE) == ped;
+  bool free = held || now - g_hands.letGoAt < g_hands.aimHold;
+  bool leftHand = g_cfg.handsFpAim && v && GET_FOLLOW_VEHICLE_CAM_VIEW_MODE() == 4 && GET_SELECTED_PED_WEAPON(ped) == WEAPON_UNARMED;
+  bool on = g_hands.want && driven && v && now >= g_hands.hornUntil && !(aiming && !g_hands.scripted) && !(free && leftHand) &&
+            GET_PED_IN_VEHICLE_SEAT(v, -1, FALSE) == ped;
   if (on) {
     Hash model = GET_ENTITY_MODEL(v);
     on = !IS_THIS_MODEL_A_BIKE(model) && !IS_THIS_MODEL_A_QUADBIKE(model);
@@ -1249,7 +1253,7 @@ void StepHandsOff(Ped ped, Vehicle v, bool driven, double now, float dt) {
   }
   if (g_hands.say) {
     static bool wasThere = false, wasAiming = false;
-    if (there != wasThere || aiming != wasAiming) Log(std::string("hands: ") + (aiming ? "aiming" : "not aiming") + ", pose " + (there ? "playing" : "not playing") + ", arm weights " + Num(g_hands.left) + " " + Num(g_hands.right));
+    if (there != wasThere || aiming != wasAiming) Log(std::string("hands: ") + (aiming ? "aiming" : "not aiming") + ", pose " + (there ? "playing" : "not playing") + ", right arm weight " + Num(g_hands.right));
     wasThere = there, wasAiming = aiming;
   }
   if (!g_hands.playing || (g_hands.seen == 1 && now >= g_hands.nextPlay && !there)) {
@@ -1273,11 +1277,7 @@ void StepHandsOff(Ped ped, Vehicle v, bool driven, double now, float dt) {
     // A slot's weight is a share of that slot, not of the arm: any at all shows the pose in full and none lets the
     // game's own arm through, so there is no fading it. An arm is let go while aim or attack is held and for aimHold
     // after (the game putting the weapon away), then takes the pose again.
-    bool free = held || now - g_hands.letGoAt < g_hands.aimHold;
-    bool leftHand = g_cfg.handsFpAim && GET_FOLLOW_VEHICLE_CAM_VIEW_MODE() == 4 && GET_SELECTED_PED_WEAPON(ped) == WEAPON_UNARMED;
-    g_hands.left = free && leftHand ? 0.0f : 1.0f;
-    g_hands.right = free && !leftHand ? 0.0f : 1.0f;
-    SET_ANIM_WEIGHT(ped, g_hands.left, 0, 0, TRUE);
+    g_hands.right = free ? 0.0f : 1.0f;
     SET_ANIM_WEIGHT(ped, g_hands.right, 1, 0, TRUE);
   }
   SET_PED_CAN_ARM_IK(ped, g_hands.armIk);
@@ -5974,7 +5974,7 @@ void HandleMessage(const Message &m, double now) {
     g_hands.say = MsgBool(m, "say", g_hands.say);
     g_cfg.handsFpAim = MsgBool(m, "fpAim", g_cfg.handsFpAim);
     Log("hands " + std::string(g_hands.want ? "off the wheel: " : "left alone: ") + g_hands.dict + " / " + g_hands.clip + ", flag " + std::to_string(g_hands.flag) +
-        ", arm ik " + (g_hands.armIk ? "on" : "off") + (g_cfg.handsFpAim ? ", the left arm let go instead while aiming unarmed in first person" : "") + (g_hands.scripted ? ", masks " + g_hands.filter + " kept, " + g_hands.aimFilter + " let go while aiming and " + Num(g_hands.aimHold) + " s after" : std::string(", whole upper body")));
+        ", arm ik " + (g_hands.armIk ? "on" : "off") + (g_cfg.handsFpAim ? ", all let go while aiming unarmed in first person" : "") + (g_hands.scripted ? ", masks " + g_hands.filter + " kept, " + g_hands.aimFilter + " let go while aiming and " + Num(g_hands.aimHold) + " s after" : std::string(", whole upper body")));
   } else if (type == "gates") {
     SetGates(MsgStr(m, "list"));
     Log("gates: " + std::to_string(g_gates.list.size()) + " places watched");
