@@ -248,7 +248,7 @@ struct Control {
   float revI = 0;        // backing up: reverse pedal added while the car is still short of the speed asked
   float revB = 0;        // backing too fast: braking (m/s^2) added while the car is still over the speed asked
   float climbUp = 0;     // up a steep climb: throttle let over the climb's ceiling while the car stood short of going
-  float climbStood = 0;  // s the climb's ceiling has held the car standing, not gaining speed
+  float climbStood = 0;  // s the climb's ceiling has held the car short: standing, rolling back or losing speed
   bool climbCap = false; // the climb's ceiling held the throttle back last frame
 } g_ctl;
 
@@ -1459,6 +1459,23 @@ void ApplyControls(float dt, double now) {
   bool grip = now < g_ctl.gripUntil;
   // all the braking asked for goes through, down to what full brake gives
   float u = std::clamp(std::clamp(accel, -12.0f, 2.5f) + g_ctl.lonI, -12.0f, 8.5f) + grade;
+  // Up a steep climb the throttle is kept to CLIMB_MARGIN over what holds the car's speed there (CLIMB_HOLD, measured on
+  // the test car), less as slowing is asked: over it a wheel spins on the loose ground and catches, and the car is kicked
+  // up to twice the speed asked (drive logs 3-4 Dec, climbs over 0.35 rad: a kick within 0.6 s after 40-75 % of the
+  // ticks the throttle was 0.1 over the hold, 5-8 % under it). A hill start's throttle, the slope term over the coasting
+  // (full throttle up 0.8 rad), is kept to it too. Once it has held the car short CLIMB_STALL_S (standing, not gaining
+  // speed; rolling back; or losing speed while asked to gain), the ceiling rises CLIMB_STALL_RISE a second, so a climb
+  // it does not hold is still made, by a heavier car than the test car too; it comes back down only while the car still
+  // gains speed, or off the climb.
+  constexpr float CLIMB_GRADE = 0.25f, CLIMB_HOLD0 = 0.27f, CLIMB_HOLD_PER_RAD = 0.35f, CLIMB_MARGIN = 0.06f, CLIMB_STALL_RISE = 0.15f;
+  constexpr float CLIMB_STALL_S = 0.5f;
+  auto climbCeiling = [&]() {
+    return CLIMB_HOLD0 + CLIMB_HOLD_PER_RAD * g_ctl.gradeF + CLIMB_MARGIN * std::clamp(1.0f + accel, 0.0f, 1.0f) + g_ctl.climbUp;
+  };
+  auto climbShort = [&](bool held) {
+    g_ctl.climbStood = held ? g_ctl.climbStood + dt : 0.0f;
+    if (g_ctl.climbStood > CLIMB_STALL_S) g_ctl.climbUp = std::min(g_ctl.climbUp + CLIMB_STALL_RISE * dt, 0.5f);
+  };
   if (speed < -0.5f && !g_user.gas) {
     // rolling backwards with no reverse asked for (a hill): the throttle stops it (the brake would back it up more)
     handbrake(false);
@@ -1467,6 +1484,13 @@ void ApplyControls(float dt, double now) {
     ThrottleFor(std::max(grade, 0.0f) + 1.0f, holdMean);
     g_ctl.drive = std::max(grade, 0.0f) + 1.0f;  // driving on, the throttle rises from there
     float throttle = std::clamp(std::max(-0.4f * speed, holdMean), std::max(0.2f, g_cfg.pedalPulse > 0 ? g_cfg.throttleEdge : 0.0f), 0.8f);
+    // asked on up a climb, no less than its ceiling, which goes on rising: the hold above is the test car's, under the
+    // ceiling, and a heavier car rolled back on it
+    if (accel > 0 && g_ctl.gradeF > CLIMB_GRADE) {
+      climbShort(true);
+      g_ctl.climbCap = true;
+      throttle = std::max(throttle, std::min(climbCeiling(), 1.0f));
+    }
     pedals(throttle, 0, throttle, 0, false);
     return;
   }
@@ -1488,24 +1512,15 @@ void ApplyControls(float dt, double now) {
   float from = speed < 3.0f ? std::max(g_ctl.drive, std::max(grade, 0.0f) + g_cfg.coastAccel) : g_ctl.drive;
   float drive = hold || hard ? 0.0f : std::min(u - coast, from + DRIVE_RISE * dt);
   if (grip) drive = std::min(drive, GRIP_DRIVE);
-  // Up a steep climb the throttle is kept to CLIMB_MARGIN over what holds the car's speed there (CLIMB_HOLD, measured on
-  // the test car), less as slowing is asked: over it a wheel spins on the loose ground and catches, and the car is kicked
-  // up to twice the speed asked (drive logs 3-4 Dec, climbs over 0.35 rad: a kick within 0.6 s after 40-75 % of the
-  // ticks the throttle was 0.1 over the hold, 5-8 % under it). A hill start's throttle, the slope term over the coasting
-  // (full throttle up 0.8 rad), is kept to it too. Once it has held the car standing, not gaining speed, CLIMB_STALL_S,
-  // the ceiling rises CLIMB_STALL_RISE a second, so a climb it does not hold is still made; it comes back down only while
-  // the car still gains speed, or off the climb.
-  constexpr float CLIMB_GRADE = 0.25f, CLIMB_HOLD0 = 0.27f, CLIMB_HOLD_PER_RAD = 0.35f, CLIMB_MARGIN = 0.06f, CLIMB_STALL_RISE = 0.15f;
-  constexpr float CLIMB_STALL_S = 0.5f;
   g_ctl.climbCap = false;
   if (!hold && !hard && !g_user.gas && g_ctl.gradeF > CLIMB_GRADE) {
-    float ceiling = CLIMB_HOLD0 + CLIMB_HOLD_PER_RAD * g_ctl.gradeF + CLIMB_MARGIN * std::clamp(1.0f + accel, 0.0f, 1.0f) + g_ctl.climbUp;
-    float most = DriveFor(ceiling);
+    float most = DriveFor(climbCeiling());
     if (drive > most) {
       drive = most;
       g_ctl.climbCap = true;
-      g_ctl.climbStood = speed < 0.5f && g_m.aMeas < 0.3f ? g_ctl.climbStood + dt : 0.0f;
-      if (g_ctl.climbStood > CLIMB_STALL_S) g_ctl.climbUp = std::min(g_ctl.climbUp + CLIMB_STALL_RISE * dt, 0.5f);
+      // rolling back counts whatever aMeas says: the body's bounce swung it over 0.3 twice a second, and the count
+      // never reached CLIMB_STALL_S
+      climbShort(speed < 0.0f || (speed < 0.5f ? g_m.aMeas < 0.3f : accel > 0.0f && g_m.aMeas < -0.3f));
     }
   }
   if (!g_ctl.climbCap) g_ctl.climbStood = 0;
