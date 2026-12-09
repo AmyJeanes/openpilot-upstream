@@ -83,6 +83,8 @@ struct Config {
   bool keyTestCtrl = true;  // the test key counts only with a Ctrl key held, and then not as the key alone
   int keyReport = VK_END;  // Ctrl+End: a behaviour report, counted for the map driver (End alone is the mark key)
   bool keyReportCtrl = true;
+  int keyMode = VK_PRIOR;  // Ctrl+Page Up: the map driver's next driving mode (Page Up alone is the traffic key)
+  bool keyModeCtrl = true;
   bool gpsRoute = false;   // our route on the game's minimap and map
   bool interleave = false;  // render the openpilot camera only on the frames it captures, the player's camera otherwise
   int interleaveLag = 0;    // game frames from a camera switch to the frame it renders in
@@ -136,6 +138,7 @@ std::atomic<int> g_rulesPresses{0};  // a running count; the map driver switches
 std::atomic<int> g_trafficPresses{0};  // likewise for its traffic mode
 std::atomic<int> g_testPresses{0};  // a running count of the test key, for the map driver
 std::atomic<int> g_reportPresses{0};  // likewise the report key: the map driver keeps a behaviour report at each new one
+std::atomic<int> g_modePresses{0};  // likewise the mode key: the map driver takes its next driving mode at each new one
 std::atomic<int> g_reportNotes{0};  // a running count of notes typed for those reports (the state's markNote with markFor "report")
 std::atomic<int> g_leftCount{0}, g_rightCount{0};  // the arrow keys' running counts, for the bridge
 // the bridge takes the arrow keys as its own (the map driver's prompts) and sets the indicator itself
@@ -470,6 +473,11 @@ void ReadConfig() {
   if (!report.empty()) {
     c.keyReportCtrl = _strnicmp(report.c_str(), "ctrl+", 5) == 0;
     c.keyReport = static_cast<int>(strtol(report.c_str() + (c.keyReportCtrl ? 5 : 0), nullptr, 0));
+  }
+  std::string mode = str("key_mode", "");  // likewise
+  if (!mode.empty()) {
+    c.keyModeCtrl = _strnicmp(mode.c_str(), "ctrl+", 5) == 0;
+    c.keyMode = static_cast<int>(strtol(mode.c_str() + (c.keyModeCtrl ? 5 : 0), nullptr, 0));
   }
   c.gpsRoute = num("gps_route", 0) != 0;
   c.interleave = num("interleave", 0) != 0;
@@ -5031,7 +5039,7 @@ void GateProbe(const std::string &id, float x, float y, float z, float r) {
 void Publish(double now, bool inVehicle) {
   std::ostringstream s;
   s << "{\"t\":" << Num(now) << ",\"inVehicle\":" << (inVehicle ? "true" : "false") << ",\"paused\":" << (IS_PAUSE_MENU_ACTIVE() ? "true" : "false")
-    << ",\"engagePresses\":" << g_engagePresses.load() << ",\"markPresses\":" << g_markPresses.load() << ",\"rulesPresses\":" << g_rulesPresses.load() << ",\"trafficPresses\":" << g_trafficPresses.load() << ",\"testPresses\":" << g_testPresses.load() << ",\"reportPresses\":" << g_reportPresses.load() << MarkState() << RecState(now) << ",\"leftPresses\":" << g_leftCount.load()
+    << ",\"engagePresses\":" << g_engagePresses.load() << ",\"markPresses\":" << g_markPresses.load() << ",\"rulesPresses\":" << g_rulesPresses.load() << ",\"trafficPresses\":" << g_trafficPresses.load() << ",\"testPresses\":" << g_testPresses.load() << ",\"reportPresses\":" << g_reportPresses.load() << ",\"modePresses\":" << g_modePresses.load() << MarkState() << RecState(now) << ",\"leftPresses\":" << g_leftCount.load()
     << ",\"rightPresses\":" << g_rightCount.load() << ",\"speedUpPresses\":" << g_speedUp.presses
     << ",\"speedDownPresses\":" << g_speedDown.presses << ",\"speedUp5Presses\":" << g_speedUp.presses5
     << ",\"speedDown5Presses\":" << g_speedDown.presses5 << ",\"resets\":" << g_m.resets;
@@ -6636,6 +6644,7 @@ extern "C" __declspec(dllexport) void CoreKey(DWORD key) {
     g_reportPresses++;
     if (!g_markPending && !g_markAsk) g_reportNote = true, g_markAsk++;  // then a note for it, unless a box is already coming
   }
+  else if (static_cast<int>(key) == g_cfg.keyMode && (!g_cfg.keyModeCtrl || GetAsyncKeyState(VK_CONTROL) < 0)) g_modePresses++;  // before the traffic key, likewise
   else if (static_cast<int>(key) == g_cfg.keyEngage) (g_aiOn ? g_aiAbortPresses : g_engagePresses)++;
   else if (static_cast<int>(key) == g_cfg.keyLeft) PressArrow(false);
   else if (static_cast<int>(key) == g_cfg.keyRight) PressArrow(true);
