@@ -3772,8 +3772,77 @@ void DrawRays(double now) {
 // "rise":[[x, y, h, g], ...]: its hits on ground that faces up; "rays":[[x, y, h, kind, model, nx, ny, nz, ray, s, round,
 // way, g], ...]: every hit with what was hit and how its surface faces; "swept":[[x0, y0, x1, y1, r, ray, round], ...]: what
 // each capsule looked at; "obstPlan": 2 while they sweep the way ahead the driver sends, 1 its plan line, 0 the car's arc;
-// "objs": the props of the game's object pool round the car (ObjsNearby)
+// "objs": the props of the game's object pool round the car (ObjsNearby); each driven vehicle's 13th field is the game
+// AI's own plan for it (AiPlan), 0 where it is not read
 std::string ObjsNearby(double now, const Vector3 &at);
+bool LightCopy(void *dst, uintptr_t src, size_t n);
+
+// The game AI's plan for a vehicle, read from the vehicle's memory (offsets of the 15 Sep build, checked live 9 Dec):
+// its AI object at vehicle+0xC10; there +0x918 the junction node it is at or coming to, +0x924 the node it leaves that
+// junction by (u16 region | u16 index << 16), +0x9a0 its turn there (1 ahead, 2 right, 4 left, 8 not known), +0x9a8
+// the junction's light command for it (1 stop, 2 amber, 3..6 go), u16 +0x2e8 how many nodes its route window holds
+// and +0x2f0 that window: up to 14 road nodes 0x30 apart, (x, y, z) first, those just passed included. Read only where
+// the exe's code at three places still uses those offsets (AiBuildOk).
+bool AiBuildOk() {
+  static int ok = -1;
+  if (ok < 0) {
+    static const struct { uintptr_t rva; uint8_t b[7]; } want[] = {{0xf4eee0, {0x48, 0x8b, 0x89, 0xe8, 0x08, 0x00, 0x00}},   // mov rcx, [rcx+0x8e8]
+                                                                  {0x16371a6, {0x48, 0x8b, 0x81, 0x10, 0x0c, 0x00, 0x00}},  // mov rax, [rcx+0xc10]
+                                                                  {0xf47c2f, {0x0f, 0xb7, 0xa9, 0xe8, 0x02, 0x00, 0x00}}};  // movzx ebp, word [rcx+0x2e8]
+    uintptr_t base = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
+    ok = 1;
+    for (const auto &w : want) {
+      uint8_t got[32];
+      bool found = false;
+      if (LightCopy(got, base + w.rva - 8, sizeof(got)))
+        for (size_t i = 0; i + sizeof(w.b) <= sizeof(got) && !found; i++) found = !std::memcmp(got + i, w.b, sizeof(w.b));
+      ok &= found ? 1 : 0;
+    }
+    Log(std::string("ai plan: the exe ") + (ok ? "matches the 15 Sep build: read" : "is another build: not read"));
+  }
+  return ok == 1;
+}
+
+// {"j":[region, index] or null, "x":[region, index] or null, "t":turn, "l":light command, "r":[[x, y], ...]}: the plan
+// as AiBuildOk says, with "r" the route window's next AI_PLAN_PTS nodes from the one the vehicle is at or coming to; "0"
+// where it can't be read
+constexpr int AI_PLAN_PTS = 4;
+std::string AiPlan(Vehicle v, const Vector3 &q) {
+  using BaseFn = uint8_t *(*)(int);
+  static auto base = reinterpret_cast<BaseFn>(GetProcAddress(GetModuleHandleW(L"ScriptHookV.dll"), "?getScriptHandleBaseAddress@@YAPEAEH@Z"));
+  if (!base || !AiBuildOk()) return "0";
+  uint8_t *veh = base(v);
+  uintptr_t ai = 0;
+  uint8_t f[0x9ac - 0x918], w[2 + 14 * 0x30 + 6];
+  if (!veh || !LightCopy(&ai, reinterpret_cast<uintptr_t>(veh) + 0xC10, sizeof(ai)) || !ai || !LightCopy(f, ai + 0x918, sizeof(f)) ||
+      !LightCopy(w, ai + 0x2e8, sizeof(w)))
+    return "0";
+  auto at = [](const uint8_t *p, size_t off) { uint32_t x; std::memcpy(&x, p + off, 4); return x; };
+  uint32_t jn = at(f, 0), ex = at(f, 0x924 - 0x918);
+  int turn = static_cast<int>(at(f, 0x9a0 - 0x918)), light = static_cast<int>(at(f, 0x9a8 - 0x918));
+  uint16_t n;
+  std::memcpy(&n, w, 2);
+  n = std::min<uint16_t>(n, 14);
+  float pts[14][3];
+  for (int i = 0; i < n; i++) std::memcpy(pts[i], w + 8 + i * 0x30, 12);
+  // the node it is at or coming to: the nearest, or the one after it once that is behind it
+  int k = -1;
+  float best = 1e9f;
+  for (int i = 0; i < n; i++) {
+    float d = std::hypot(pts[i][0] - q.x, pts[i][1] - q.y);
+    if (std::isfinite(d) && d < best) best = d, k = i;
+  }
+  if (k >= 0 && k + 1 < n && (pts[k][0] - q.x) * (pts[k + 1][0] - pts[k][0]) + (pts[k][1] - q.y) * (pts[k + 1][1] - pts[k][1]) < 0) k++;
+  auto node = [](uint32_t a) { return (a & 0xffff) == 0xffff ? std::string("null") : "[" + std::to_string(a & 0xffff) + "," + std::to_string(a >> 16) + "]"; };
+  char b[64];
+  std::string r;
+  for (int i = std::max(k, 0); k >= 0 && best < 60.0f && i < n && i < k + AI_PLAN_PTS; i++) {
+    snprintf(b, sizeof(b), "%s[%.1f,%.1f]", r.empty() ? "" : ",", pts[i][0], pts[i][1]);
+    r += b;
+  }
+  return "{\"j\":" + node(jn) + ",\"x\":" + node(ex) + ",\"t\":" + std::to_string(turn) + ",\"l\":" + std::to_string(light) + ",\"r\":[" + r + "]}";
+}
+
 std::string Nearby(double now) {
   static std::string out;
   static double next = 0;
@@ -3820,7 +3889,7 @@ std::string Nearby(double now) {
     if (!list.empty()) list += ",";
     list += "[" + num(rel.x) + "," + num(rel.y) + "," + num(WrapDeg(GET_ENTITY_HEADING(v) - heading)) + "," + num(vx) + "," + num(vy) + "," +
             num(mn.x) + "," + num(mx.x) + "," + num(mn.y) + "," + num(mx.y) + "," + (driven ? "1" : "0") + "," + std::to_string(v) + "," +
-            (driven && IS_VEHICLE_STOPPED_AT_TRAFFIC_LIGHTS(v) ? "1" : "0") + "]";
+            (driven && IS_VEHICLE_STOPPED_AT_TRAFFIC_LIGHTS(v) ? "1" : "0") + "," + (driven ? AiPlan(v, q) : std::string("0")) + "]";
   }
   static VehicleHandles peds;
   count = AllPeds(peds);
