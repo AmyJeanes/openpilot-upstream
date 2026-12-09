@@ -1932,9 +1932,11 @@ struct PlanLine {
 } g_plan;
 constexpr double PLAN_STALE = 0.6;
 // what the driver made of the rays' hits, for the overlay's rays view (DrawRays): markers by kind (T a thing counted, L a
-// lip, S a face along the way, A what the way round is chosen against) and the way round in words
+// lip, S a face along the way, A what the way round is chosen against) and the way round in words; and every thing near
+// its way with how it treats it (drive.py's drivable view: a letter, RAY_TREATS), labelled where it stands
 struct RayDbg {
   std::vector<std::pair<char, std::vector<P3>>> marks;
+  std::vector<std::pair<P3, char>> obs;
   std::string txt;
   double t = -1e9;
 } g_rayDbg;
@@ -3635,12 +3637,45 @@ void DrawRaysLegend() {
   }
 }
 
+// the drivable view's treatments by raydbg's ob letter (drivable.py CODE), and the plan's line kind each thing's outline
+// and each layer's edge come in (drivable.py DRAW), for the labels and the legend
+struct RayTreat {
+  char code, kind;
+  const char *words;
+};
+constexpr RayTreat RAY_TREATS[] = {
+    {'s', 'D', "stopped for"}, {'w', 'D', "waiting to go round"}, {'h', 'D', "in the way"}, {'r', 'R', "gone round"},
+    {'a', 'M', "soft: avoided"}, {'c', 'w', "passed close"}, {'o', 'S', "driven over"}, {'v', 'S', "soft: driven over"},
+    {'g', 'y', "gate"}, {'t', 'j', "watched"}, {'1', 'z', "seen once"},
+};
+constexpr std::pair<char, const char *> RAY_LAYERS[] = {
+    {'n', "layer 1: the lane's own band"}, {'C', "layer 2: a lane the same way"}, {'K', "layer 2: a lane the other way"},
+    {'p', "layer 2: road to the kerb"}, {'b', "layer 3: past the kerb, last resort"},
+};
+
+// the drivable view's legend, over the rays view's (DrawRaysLegend), while the driver sends it
+void DrawViewLegend(float bottom) {
+  if (g_shot.on && g_shot.hud) return;
+  constexpr float STEP = 0.022f;
+  float y = bottom - STEP * static_cast<float>(std::size(RAY_LAYERS) + std::size(RAY_TREATS) - 3);  // the three stops share a row, as do the two driven over
+  auto row = [&](char kind, const std::string &label) {
+    const KindStyle &s = StyleOf(kind);
+    DRAW_RECT(0.979f, y + 0.011f, 0.008f, 0.014f, s.r, s.g, s.b, 255, FALSE);
+    DrawText(label, 0.970f, y, 0.30f, 235, 235, 235);
+    y += STEP;
+  };
+  for (const auto &[kind, label] : RAY_LAYERS) row(kind, label);
+  row('D', "stopped for, waiting to go round, in the way");
+  for (const RayTreat &t : RAY_TREATS)
+    if (t.kind != 'D' && t.code != 'o') row(t.kind, t.code == 'v' ? "driven over (a lip; soft: a bin bag)" : t.words);
+}
+
 // The overlay's rays view (the debug key's last level): each capsule of each piece's latest round as two side lines
 // and a ring at each end, at its height (green clear, red where it met something, ending there), with a post at each
 // piece's ends up from the plan's ground where they follow it; each hit as a small ball by what it is (white the map,
 // magenta an object, blue a vehicle) with a tick 0.4 m along its surface's normal; and what the driver made of the hits
 // (raydbg): red a thing counted, yellow a lip, grey a face along the way, orange what the way round is chosen against;
-// the way round in words, and a legend
+// the way round in words, and a legend; the drivable view's things labelled with their treatment, near the camera
 void DrawRays(double now) {
   for (int q = 0; q < 2; q++)
     for (int k = 0; k < g_obstCount[q]; k++) {
@@ -3669,6 +3704,30 @@ void DrawRays(double now) {
   DrawRaysLegend();
   DrawText(g_obstPlan == 2 ? "rays along the way ahead, over its surface" : g_obstPlan ? "rays along the plan, over its surface" : "rays along the arc, over its surface", 0.985f, 0.62f, 0.33f, 200, 200, 255);
   if (now - g_rayDbg.t > PLAN_STALE) return;
+  if (!g_rayDbg.obs.empty()) {
+    DrawViewLegend(0.60f - 0.022f * 12);  // above the rays view's own twelve rows
+    constexpr float LABEL_M = 40.0f;
+    Vector3 cam = GET_FINAL_RENDERED_CAM_COORD();
+    for (const auto &[p, code] : g_rayDbg.obs) {
+      if (code == '-' || std::hypot(p.x - cam.x, p.y - cam.y, p.z - cam.z) > LABEL_M) continue;
+      const RayTreat *t = nullptr;
+      for (const RayTreat &r : RAY_TREATS)
+        if (r.code == code) t = &r;
+      if (!t) continue;
+      const KindStyle &s = StyleOf(t->kind);
+      SET_DRAW_ORIGIN(p.x, p.y, p.z + 1.2f, 0);
+      SET_TEXT_FONT(4);
+      SET_TEXT_SCALE(0.32f, 0.32f);
+      SET_TEXT_COLOUR(s.r, s.g, s.b, 255);
+      SET_TEXT_OUTLINE();
+      SET_TEXT_WRAP(0.0f, 1.0f);
+      SET_TEXT_JUSTIFICATION(0);
+      BEGIN_TEXT_COMMAND_DISPLAY_TEXT("STRING");
+      ADD_TEXT_COMPONENT_SUBSTRING_PLAYER_NAME(t->words);
+      END_TEXT_COMMAND_DISPLAY_TEXT(0.0f, 0.0f, 0);
+      CLEAR_DRAW_ORIGIN();
+    }
+  }
   for (const auto &[kind, pts] : g_rayDbg.marks) {
     const Rgb &col = kind == 'L' ? SAID_LIP : kind == 'S' ? SAID_SIDE : kind == 'A' ? SAID_ROUND : SAID_THING;
     float size = kind == 'A' ? 0.30f : 0.18f;
@@ -5529,6 +5588,14 @@ void HandleMessage(const Message &m, double now) {
         if (std::sscanf(tok.c_str(), "%f,%f,%f", &x, &y, &z) == 3 && pts.size() < 80) pts.push_back({x, y, z});
       }
       g_rayDbg.marks.emplace_back(seg[0], std::move(pts));
+    }
+    // ob: "x,y,z,c;..." each thing near the way, c its treatment (RAY_TREATS); left out by a driver from before the view
+    g_rayDbg.obs.clear();
+    std::stringstream obs(MsgStr(m, "ob"));
+    while (std::getline(obs, tok, ';')) {
+      float x, y, z;
+      char c;
+      if (std::sscanf(tok.c_str(), "%f,%f,%f,%c", &x, &y, &z, &c) == 4 && g_rayDbg.obs.size() < 60) g_rayDbg.obs.push_back({{x, y, z}, c});
     }
     g_rayDbg.txt = MsgStr(m, "txt").substr(0, 160);
     g_rayDbg.t = now;
