@@ -107,6 +107,9 @@ inline void SET_ENTITY_COLLISION(Entity e, BOOL on, BOOL keepPhysics) { Invoke(0
 inline BOOL IS_ENTITY_STATIC(Entity e) { return Invoke<BOOL>(0x1218E6886D3D8327, e); }
 inline BOOL DOES_ENTITY_HAVE_PHYSICS(Entity e) { return Invoke<BOOL>(0xDA95EA3317CC5064, e); }
 inline BOOL IS_ENTITY_A_MISSION_ENTITY(Entity e) { return Invoke<BOOL>(0x0A7B270912999B3C, e); }
+inline BOOL IS_ENTITY_ATTACHED(Entity e) { return Invoke<BOOL>(0xB346476EF1A64897, e); }
+inline BOOL IS_ENTITY_VISIBLE(Entity e) { return Invoke<BOOL>(0x47D6F43D77935C75, e); }
+inline BOOL GET_ENTITY_COLLISION_DISABLED(Entity e) { return Invoke<BOOL>(0xCCF1E97BEFDAE480, e); }
 inline BOOL GET_MISSION_FLAG() { return Invoke<BOOL>(0xA33CDCCDA663159E); }
 // searches 0.5 m round the place; the hash is written to an 8-byte slot
 inline BOOL DOOR_SYSTEM_FIND_EXISTING_DOOR(float x, float y, float z, Hash model, uint64_t *door) { return Invoke<BOOL>(0x589F80B325CC82C5, x, y, z, model, door); }
