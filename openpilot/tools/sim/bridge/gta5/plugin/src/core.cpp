@@ -3686,7 +3686,9 @@ void DrawRays(double now) {
 // foot's place, velocity and world height (its middle, about a metre up), within NEARBY_PED_*; "obst":[[x, y], ...], "obstAhead":OBST_AHEAD: Obstacles' hits;
 // "rise":[[x, y, h, g], ...]: its hits on ground that faces up; "rays":[[x, y, h, kind, model, nx, ny, nz, ray, s, round,
 // way, g], ...]: every hit with what was hit and how its surface faces; "swept":[[x0, y0, x1, y1, r, ray, round], ...]: what
-// each capsule looked at; "obstPlan": 2 while they sweep the way ahead the driver sends, 1 its plan line, 0 the car's arc
+// each capsule looked at; "obstPlan": 2 while they sweep the way ahead the driver sends, 1 its plan line, 0 the car's arc;
+// "objs": the props of the game's object pool round the car (ObjsNearby)
+std::string ObjsNearby(double now, const Vector3 &at);
 std::string Nearby(double now) {
   static std::string out;
   static double next = 0;
@@ -3756,7 +3758,7 @@ std::string Nearby(double now) {
   }
   out = "\"nearby\":{\"dims\":[" + num(ownMin.x) + "," + num(ownMax.x) + "," + num(ownMin.y) + "," + num(ownMax.y) + "],\"ahead\":" +
         num(NEARBY_AHEAD) + ",\"side\":" + num(NEARBY_SIDE_AHEAD) + ",\"v\":[" + list + "],\"p\":[" + pedList + "],\"obst\":[" +
-        ObstNearby(g_veh.handle) + "],\"obstAhead\":" + num(OBST_AHEAD) + ",\"rise\":[" + g_obstRise + "],\"rays\":[" + g_obstRays + "],\"swept\":[" + g_obstSwept + "],\"ground\":[" + g_obstGround + "],\"obstPlan\":" + std::to_string(g_obstPlan) + "}";
+        ObstNearby(g_veh.handle) + "],\"obstAhead\":" + num(OBST_AHEAD) + ",\"rise\":[" + g_obstRise + "],\"rays\":[" + g_obstRays + "],\"swept\":[" + g_obstSwept + "],\"ground\":[" + g_obstGround + "],\"obstPlan\":" + std::to_string(g_obstPlan) + ",\"objs\":[" + ObjsNearby(now, p) + "]}";
   return out;
 }
 
@@ -4680,6 +4682,78 @@ DoorReading ReadDoor(Hash model, const Vector3 &p, Hash door) {
 
 float RotChange(const Vector3 &a, const Vector3 &b) {
   return std::max({std::fabs(WrapDeg(a.x - b.x)), std::fabs(WrapDeg(a.y - b.y)), std::fabs(WrapDeg(a.z - b.z))});
+}
+
+// The props round the car, for the map driver to hold against its swept body beyond the rays' reach (the rays keep the
+// map's walls, kerbs and buildings, which are not in the pool), as nearby's "objs":[[x, y, z, yaw, model, x0, y0, z0, x1,
+// y1, z1, gate], ...]: each object's world place and heading (deg), its model, the model's bounds in its own frame, and
+// gate 1 for one at least GATE_LONG long that is a door (in the door system, or read locked or ajar) or has turned
+// since an earlier walk (a gate leaf, an arm). The OBJS_MAX nearest within OBJS_NEAR m and OBJS_LEVEL m up or down;
+// not one attached to something (carried, towed), hidden, with its collision off, or over OBJS_BIG m long. The pool is
+// walked once an OBJS_EVERY s, and the list kept as text between.
+constexpr float OBJS_NEAR = 150.0f, OBJS_LEVEL = 30.0f, OBJS_BIG = 25.0f, OBJS_TURN_DEG = 2.0f;
+constexpr size_t OBJS_MAX = 256;
+constexpr double OBJS_EVERY = 1.0;
+
+std::string ObjsNearby(double now, const Vector3 &at) {
+  static std::string out;
+  static double next = 0;
+  if (now < next) return out;
+  next = now + OBJS_EVERY;
+  static ObjectHandles handles;
+  int n = AllObjects(handles);
+  if (n < 0) return out = "";
+  struct Prop {
+    float d2;
+    Entity e;
+    Vector3 p;
+  };
+  static std::vector<Prop> props;
+  props.clear();
+  for (int i = 0; i < n; i++) {
+    Entity e = handles[i];
+    if (!DOES_ENTITY_EXIST(e)) continue;
+    Vector3 p = GET_ENTITY_COORDS(e, FALSE);
+    float dx = p.x - at.x, dy = p.y - at.y, d2 = dx * dx + dy * dy;
+    if (d2 > OBJS_NEAR * OBJS_NEAR || std::fabs(p.z - at.z) > OBJS_LEVEL) continue;
+    props.push_back({d2, e, p});
+  }
+  std::sort(props.begin(), props.end(), [](const Prop &a, const Prop &b) { return a.d2 < b.d2; });
+  static std::unordered_map<Hash, std::pair<Vector3, Vector3>> dims;
+  static std::unordered_map<int, std::pair<Vector3, bool>> long_parts;  // each long one's rotation at the last walk, and whether it is a gate
+  std::unordered_map<int, std::pair<Vector3, bool>> parts;
+  std::string list;
+  size_t kept = 0;
+  for (const Prop &o : props) {
+    if (kept >= OBJS_MAX) break;
+    if (IS_ENTITY_ATTACHED(o.e) || !IS_ENTITY_VISIBLE(o.e) || GET_ENTITY_COLLISION_DISABLED(o.e)) continue;
+    Hash model = GET_ENTITY_MODEL(o.e);
+    auto it = dims.find(model);
+    if (it == dims.end()) {
+      Vector3 mn{}, mx{};
+      GET_MODEL_DIMENSIONS(model, &mn, &mx);
+      it = dims.emplace(model, std::make_pair(mn, mx)).first;
+    }
+    const auto &[mn, mx] = it->second;
+    float wide = mx.x - mn.x, length = mx.y - mn.y;
+    if (wide <= 0 || length <= 0 || mx.z <= mn.z || std::max(wide, length) > OBJS_BIG) continue;
+    bool gate = false;
+    if (std::max(wide, length) >= GATE_LONG) {
+      Vector3 rot = GET_ENTITY_ROTATION(o.e, 2);
+      auto was = long_parts.find(o.e);
+      gate = was != long_parts.end() && (was->second.second || RotChange(was->second.first, rot) > OBJS_TURN_DEG);
+      if (!gate) gate = ReadDoor(model, o.p, 0).kind != 3;
+      parts[o.e] = {rot, gate};
+    }
+    char buf[220];
+    snprintf(buf, sizeof(buf), "[%.2f,%.2f,%.2f,%.1f,%u,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%d]", o.p.x, o.p.y, o.p.z, GET_ENTITY_HEADING(o.e), static_cast<unsigned>(model), mn.x, mn.y, mn.z,
+             mx.x, mx.y, mx.z, gate ? 1 : 0);
+    if (!list.empty()) list += ",";
+    list += buf;
+    kept++;
+  }
+  long_parts = std::move(parts);
+  return out = list;
 }
 
 void FindGateParts(const Vector3 &at) {
