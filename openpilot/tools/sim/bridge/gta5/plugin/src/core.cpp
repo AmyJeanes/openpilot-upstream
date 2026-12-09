@@ -2951,6 +2951,10 @@ int AllPeds(VehicleHandles &handles) {
 // or ended: what was looked at and found clear, for the driver to let go of a hit that is not there.
 constexpr float OBST_AHEAD = 36.0f, OBST_SEG = 12.0f, OBST_LOW = 0.3f, OBST_TOP = 0.15f, OBST_WIDEN = 0.2f, OBST_FACE = 0.6f;
 constexpr float OBST_BACK = 1.0f, OBST_SAG = 0.25f, OBST_OFF_PLAN = 1.0f;  // m: behind the driven point the near part begins; a piece's chord off the path at most; the nose this far off the plan line: the arc swept
+// m: a plan backwards ("v", the map driver backing or turning round) whose start is within OBST_OFF_PLAN of the tail, with
+// none ahead, is swept from OBST_BACK ahead of the driven point back along it and on to this far past the tail: the
+// driver holds a backing's and a turning round's swept body clear of what is met there (drive.py things_near)
+constexpr float OBST_REV_AHEAD = 12.0f;
 constexpr double OBST_EVERY = 0.07;  // a round is one piece of one part: the parts turn about
 constexpr int OBST_FLAGS = 1 | 16, OBST_OPTIONS = 1 | 4;  // map and objects; glass and no-collision left out, see-through kept
 constexpr int OBST_PIECES = 8;  // pieces of a part at most (the last stretched to the part's end)
@@ -2988,7 +2992,7 @@ std::string g_obstRise, g_obstRays, g_obstSwept;
 // break_caps): "s0,step,h,h,..." from s0 m along the way every step m, h m over the car's bottom (null: none)
 std::string g_obstGround;
 constexpr float PATH_GROUND_STEP = 0.5f;
-int g_obstPlan = 0;  // the last round swept the driver's plan (1), the way ahead it sends beside it (2), or the car's arc (0)
+int g_obstPlan = 0;  // the last round swept the driver's plan (1), the way ahead it sends beside it (2), its plan backwards (3), or the car's arc (0)
 float g_obstBottom = 0;  // the car's model's bottom, under its origin
 
 // the rays view's colours (DrawRays and its legend)
@@ -3147,15 +3151,50 @@ static float SheerBetween(float xl, float yl, float zl, float xr, float yr, floa
 
 // the way ahead the driver sends beside its plan (the plan's line, on past where the plan stops: at a stop the plan is
 // empty), else its plan line, while fresh and the nose is within OBST_OFF_PLAN of it (the car's own way, moved over
-// round what it steers past), else the arc the car is turning on; from OBST_BACK behind the driven point, and on
-// straight past the end. The ground under it from the car's own (bottom: its model's, under its origin) on: the surface
+// round what it steers past), else its plan backwards while fresh and the tail within OBST_OFF_PLAN of it (swept the
+// other way: from OBST_BACK ahead of the driven point, past the tail), else the arc the car is turning on; from
+// OBST_BACK behind the driven point, and on straight past the end. The ground under it from the car's own (bottom: its model's, under its origin) on: the surface
 // under each point (SurfaceAt; until probed, the line's own ground, or the game's along the arc) while it keeps to the
 // grade the path ran at, or to the driver's own rise or fall, from the last point kept, or the wheels roll up to it
 // from there (nothing sheer over PATH_Z_SHEER stands in the surface between), else the driver's own rise or fall
 // carried on (else the grade), so a probe that found a crate's or a wall's top is not taken for the road
-static ObstPath SweepPath(const Vector3 &o, float bottom, float front, double now, int &onPlan) {
+static ObstPath SweepPath(const Vector3 &o, float bottom, float front, float rear, double now, int &onPlan) {
   ObstPath p;
   float h = g_m.heading * DEG, fx = -std::sin(h), fy = std::cos(h);
+  // whether an end of the car (m ahead of its origin: the nose, or less than 0 the tail) is within OBST_OFF_PLAN of a line
+  auto onLine = [&](const std::vector<P3> &line, float end) {
+    float nx = o.x + fx * end, ny = o.y + fy * end, best = 1e9f;
+    for (size_t i = 1; i < line.size(); i++) {
+      const P3 &a = line[i - 1], &b = line[i];
+      float dx = b.x - a.x, dy = b.y - a.y, l2 = std::max(dx * dx + dy * dy, 1e-6f);
+      float u = std::clamp(((nx - a.x) * dx + (ny - a.y) * dy) / l2, 0.0f, 1.0f);
+      best = std::min(best, std::hypot(a.x + u * dx - nx, a.y + u * dy - ny));
+    }
+    return line.size() >= 2 && best <= OBST_OFF_PLAN;
+  };
+  onPlan = 0;
+  const std::vector<P3> *line = nullptr;
+  const std::vector<float> *sent = nullptr;
+  if (now - g_plan.t < PLAN_STALE) {
+    if (onLine(g_plan.way, front)) {
+      line = &g_plan.way, onPlan = 2;
+      sent = g_plan.wayZ.size() == line->size() ? &g_plan.wayZ : nullptr;
+    } else {
+      for (size_t k = 0; k < g_plan.lines.size(); k++)
+        if (g_plan.lines[k].first == 'V' && onLine(g_plan.lines[k].second, front)) {
+          line = &g_plan.lines[k].second, onPlan = 1;
+          sent = k < g_plan.mapZ.size() && g_plan.mapZ[k].size() == line->size() ? &g_plan.mapZ[k] : nullptr;
+        }
+      // with none ahead, the plan backwards from the tail (a backing, a turning round's move): swept that way
+      for (size_t k = 0; !line && k < g_plan.lines.size(); k++)
+        if (g_plan.lines[k].first == 'v' && onLine(g_plan.lines[k].second, -rear)) {
+          line = &g_plan.lines[k].second, onPlan = 3;
+          sent = k < g_plan.mapZ.size() && g_plan.mapZ[k].size() == line->size() ? &g_plan.mapZ[k] : nullptr;
+        }
+    }
+  }
+  // the way the car will go (backwards: behind it), its end that leads, and how far past that the way is swept
+  float dir = onPlan == 3 ? -1.0f : 1.0f, wx = fx * dir, wy = fy * dir, lead = onPlan == 3 ? rear : front, reach = onPlan == 3 ? OBST_REV_AHEAD : OBST_AHEAD;
   auto add = [&](float x, float y, float z, bool known) {
     if (!p.x.empty()) {
       float d = std::hypot(x - p.x.back(), y - p.y.back());
@@ -3166,13 +3205,13 @@ static ObstPath SweepPath(const Vector3 &o, float bottom, float front, double no
     }
     p.x.push_back(x), p.y.push_back(y), p.z.push_back(z), p.known.push_back(known);
   };
-  float slope = std::tan(std::clamp(g_m.grade, -1.2f, 1.2f)), zc = o.z + bottom;
+  float slope = std::tan(std::clamp(g_m.grade, -1.2f, 1.2f)) * dir, zc = o.z + bottom;
   int budget = SURFACE_PROBES;
   // behind the car the surface it stood on, not what its pitch makes of it: on a ledge its tail is over the ground above
   float behind = zc - OBST_BACK * slope, under, facing;
-  bool stood = SurfaceProbe(o.x - fx * OBST_BACK, o.y - fy * OBST_BACK, behind, now, budget, SURFACE_GRID, under, facing) > 0 && facing > OBST_WALL && std::fabs(under - behind) < 1.0f;
+  bool stood = SurfaceProbe(o.x - wx * OBST_BACK, o.y - wy * OBST_BACK, behind, now, budget, SURFACE_GRID, under, facing) > 0 && facing > OBST_WALL && std::fabs(under - behind) < 1.0f;
   if (stood) behind = under;
-  add(o.x - fx * OBST_BACK, o.y - fy * OBST_BACK, behind, stood);
+  add(o.x - wx * OBST_BACK, o.y - wy * OBST_BACK, behind, stood);
   add(o.x, o.y, zc, true);
   // First each point's ground as probed (NaN: none) and the height the driver sent for it, then what is kept of them.
   // The last point gathered: where, how far along, its height (or the guess carried on), the grade to it, the one before
@@ -3182,7 +3221,7 @@ static ObstPath SweepPath(const Vector3 &o, float bottom, float front, double no
     bool object;  // that surface is an object's top
   };
   std::vector<Cand> cs;
-  float lx = o.x, ly = o.y, ls = 0, lz = zc, lgrade = std::clamp(slope, -PATH_Z_GRADE, PATH_Z_GRADE), px = o.x - fx, py = o.y - fy;
+  float lx = o.x, ly = o.y, ls = 0, lz = zc, lgrade = std::clamp(slope, -PATH_Z_GRADE, PATH_Z_GRADE), px = o.x - wx, py = o.y - wy;
   auto gather = [&](float x, float y, float z, float mz, bool surface, bool object) {
     float ds = std::hypot(x - lx, y - ly);
     if (ds < 0.05f) return;
@@ -3205,36 +3244,10 @@ static ObstPath SweepPath(const Vector3 &o, float bottom, float front, double no
     }
     gather(x, y, z, NAN, surface, object);
   };
-  // whether the nose is within OBST_OFF_PLAN of a line
-  auto onLine = [&](const std::vector<P3> &line) {
-    float nx = o.x + fx * front, ny = o.y + fy * front, best = 1e9f;
-    for (size_t i = 1; i < line.size(); i++) {
-      const P3 &a = line[i - 1], &b = line[i];
-      float dx = b.x - a.x, dy = b.y - a.y, l2 = std::max(dx * dx + dy * dy, 1e-6f);
-      float u = std::clamp(((nx - a.x) * dx + (ny - a.y) * dy) / l2, 0.0f, 1.0f);
-      best = std::min(best, std::hypot(a.x + u * dx - nx, a.y + u * dy - ny));
-    }
-    return line.size() >= 2 && best <= OBST_OFF_PLAN;
-  };
-  onPlan = 0;
-  const std::vector<P3> *line = nullptr;
-  const std::vector<float> *sent = nullptr;
-  if (now - g_plan.t < PLAN_STALE) {
-    if (onLine(g_plan.way)) {
-      line = &g_plan.way, onPlan = 2;
-      sent = g_plan.wayZ.size() == line->size() ? &g_plan.wayZ : nullptr;
-    } else {
-      for (size_t k = 0; k < g_plan.lines.size(); k++)
-        if (g_plan.lines[k].first == 'V' && onLine(g_plan.lines[k].second)) {
-          line = &g_plan.lines[k].second, onPlan = 1;
-          sent = k < g_plan.mapZ.size() && g_plan.mapZ[k].size() == line->size() ? &g_plan.mapZ[k] : nullptr;
-        }
-    }
-  }
   if (line) {
     for (size_t i = 0; i < line->size(); i++) {
       const P3 &q = (*line)[i];
-      if ((q.x - o.x) * fx + (q.y - o.y) * fy <= 0.5f) continue;
+      if ((q.x - o.x) * wx + (q.y - o.y) * wy <= 0.5f) continue;
       float z = q.z, carried = std::min(lz + std::hypot(q.x - lx, q.y - ly) * lgrade, q.z + SENT_RAISE);
       bool object = false, surface = SurfaceAt(q.x, q.y, std::max(q.z, carried + CARRIED_ABOVE - SURFACE_ABOVE), now, budget, z, &object);
       // the line's first point is the car's nose, at a height the driver guessed from the car's pitch, not the map's
@@ -3248,8 +3261,8 @@ static ObstPath SweepPath(const Vector3 &o, float bottom, float front, double no
       probed(x, y);
     }
   }
-  if (ls < front + OBST_AHEAD) {  // on straight past the line's end
-    float dx = lx - px, dy = ly - py, d = std::max(std::hypot(dx, dy), 1e-6f), x0 = lx, y0 = ly, s0 = ls, end = front + OBST_AHEAD + 1.0f;
+  if (ls < lead + reach) {  // on straight past the line's end
+    float dx = lx - px, dy = ly - py, d = std::max(std::hypot(dx, dy), 1e-6f), x0 = lx, y0 = ly, s0 = ls, end = lead + reach + 1.0f;
     for (float s = std::min(s0 + PATH_EXTEND_STEP, end);; s = std::min(s + PATH_EXTEND_STEP, end)) {
       float x = x0 + dx / d * (s - s0), y = y0 + dy / d * (s - s0);
       probed(x, y);
@@ -3485,7 +3498,19 @@ void Obstacles(double now) {
   GET_MODEL_DIMENSIONS(g_veh.model, &mn, &mx);
   g_obstBottom = mn.z;
   Vector3 o = GET_ENTITY_COORDS(v, TRUE);
-  ObstPath path = SweepPath(o, mn.z, mx.y, now, g_obstPlan);
+  ObstPath path = SweepPath(o, mn.z, mx.y, -mn.y, now, g_obstPlan);
+  // backwards (obstPlan 3) the way is swept from the tail, all of it as the near part; a change of way lets go of
+  // every piece swept the other way, whose places no longer lie along it
+  static bool backed = false;
+  bool back = g_obstPlan == 3;
+  float lead = back ? -mn.y : mx.y, reach = back ? OBST_REV_AHEAD : OBST_AHEAD;
+  if (back != backed) {
+    backed = back;
+    for (int q = 0; q < 2; q++) {
+      for (int k = 0; k < g_obstCount[q]; k++) g_obstPieces[q][k] = ObstPiece{};
+      g_obstCount[q] = 0;
+    }
+  }
   {
     std::string ground;
     if (path.z.size() >= 2 && path.z.size() == path.s.size() && path.known.size() == path.z.size()) {
@@ -3505,9 +3530,9 @@ void Obstacles(double now) {
     }
     g_obstGround.swap(ground);
   }
-  part = 1 - part;
+  part = back ? 0 : 1 - part;
   float cuts[OBST_PIECES + 1];
-  int n = part ? Pieces(path, mx.y + OBST_SEG, mx.y + OBST_AHEAD, cuts) : Pieces(path, -OBST_BACK, mx.y + OBST_SEG, cuts);
+  int n = part ? Pieces(path, lead + OBST_SEG, lead + reach, cuts) : Pieces(path, -OBST_BACK, lead + std::min(OBST_SEG, reach), cuts);
   for (int k = n; k < g_obstCount[part]; k++) g_obstPieces[part][k] = ObstPiece{};  // a part in fewer pieces than before
   g_obstCount[part] = n;
   if (n < 1) return;
@@ -3519,11 +3544,12 @@ void Obstacles(double now) {
   PieceGround(path, sa, sb, za, zb);
   grounded = std::isfinite(za) && std::isfinite(zb);
   // on a bend the car turns about its rear axle and its nose's outer corner swings out of the line (drive.py
-  // bend_reach): the bend where its nose comes to the piece, from its driven point's place on
-  float bend = std::clamp(PathBend(path, sa - mx.y, sb), -OBST_BEND_K, OBST_BEND_K), out = 0;
+  // bend_reach): the bend where its nose comes to the piece, from its driven point's place on (backwards its tail's,
+  // which lies nearer the rear axle and swings out less)
+  float bend = std::clamp(PathBend(path, sa - lead, sb), -OBST_BEND_K, OBST_BEND_K), out = 0;
   if (std::fabs(bend) > 1e-3f) {
     float ro = 1.0f / std::fabs(bend), ri = std::sqrt(std::max(ro * ro - OBST_LR * OBST_LR, 0.01f)), half = (mx.x - mn.x) / 2;
-    out = std::max(std::hypot(ri + half, mx.y + OBST_LR) - ro - half, 0.0f);
+    out = std::max(std::hypot(ri + half, back ? lead - OBST_LR : lead + OBST_LR) - ro - half, 0.0f);
   }
   pieceEnds[0] = Vector3{ax, 0, ay, 0, PathZ(path, sa), 0}, pieceEnds[1] = Vector3{bx, 0, by, 0, PathZ(path, sb), 0};
   swept = std::move(path);
@@ -3702,7 +3728,7 @@ void DrawRays(double now) {
       }
     }
   DrawRaysLegend();
-  DrawText(g_obstPlan == 2 ? "rays along the way ahead, over its surface" : g_obstPlan ? "rays along the plan, over its surface" : "rays along the arc, over its surface", 0.985f, 0.62f, 0.33f, 200, 200, 255);
+  DrawText(g_obstPlan == 3 ? "rays along the plan backwards, over its surface" : g_obstPlan == 2 ? "rays along the way ahead, over its surface" : g_obstPlan ? "rays along the plan, over its surface" : "rays along the arc, over its surface", 0.985f, 0.62f, 0.33f, 200, 200, 255);
   if (now - g_rayDbg.t > PLAN_STALE) return;
   if (!g_rayDbg.obs.empty()) {
     DrawViewLegend(0.60f - 0.022f * 12);  // above the rays view's own twelve rows
