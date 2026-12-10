@@ -391,6 +391,7 @@ struct Ai {
 std::atomic<bool> g_aiOn{false};
 std::atomic<int> g_aiAbortPresses{0};  // the engage key while the AI drives
 bool LeadTruth(float &ahead, float &left, float &speed);
+std::string SpawnState();
 float CameraHeight(double now);
 float VehicleAhead(double now);
 std::string AiState(Vehicle v);
@@ -5074,7 +5075,7 @@ void Publish(double now, bool inVehicle) {
   std::string witness = Witness(now), lights = LightsState(now);
   RecordLights(now, lights, witness);
   s << "," << WorldState(now) << "," << DensityState() << "," << ShadowsState() << "," << ClockState(now) << "," << witness << "," << lights << "," << GatesState(now)
-    << "," << PluginState() << "}";
+    << "," << SpawnState() << "," << PluginState() << "}";
   std::lock_guard lk(g_stateMutex);
   g_state = s.str();
 }
@@ -5249,13 +5250,168 @@ void RemoveLead() {
   g_lead.veh = g_lead.driver = 0;
 }
 
-// deletes cars of a model near the player's, other than the player's own: test leads left behind
+// *** obstacles the map driver places (spawn, despawn) ***
+//
+// {"type": "spawn", "id": n, "model": a name or 0x hash, "x", "y", "z", "heading", "frozen": 0|1, "hazards": 0|1,
+// "engineOff": 0|1}: a prop or a vehicle (by its model) set down on the ground there, kept until the despawn command
+// ({"type": "despawn", "id": n} or {"all": 1}), the link to the bridge going or coming, or the core unloading. The
+// driver's id is kept (none: the next of the plugin's own). Never within SPAWN_GATE_M of a gate the gates command
+// listed. Script-owned only so they can be deleted: not the player's, no blip, locked so no ped drives one off. The
+// state's "spawned":{"next", "p":[[id, model, vehicle 0|1, x, y, z, heading], ...], "f":[[id, why], ...]} says where
+// each one is now (a pushed cone moves) and the last refusals.
+struct SpawnAsk {
+  int id = 0;
+  Hash model = 0;
+  Vector3 at{};
+  float heading = 0;
+  bool frozen = false, hazards = false, engineOff = false;
+  double t = 0;
+};
+struct Placed {
+  int id = 0;
+  Entity e = 0;
+  Hash model = 0;
+  bool vehicle = false;
+};
+struct Spawns {
+  std::vector<SpawnAsk> asks;
+  std::vector<Placed> placed;
+  std::deque<std::pair<int, std::string>> failed;
+  int next = 1;
+} g_spawn;
+constexpr float SPAWN_GATE_M = 25.0f;
+constexpr size_t SPAWN_MAX = 32, SPAWN_FAILED = 8;
+constexpr double SPAWN_LOAD_S = 10.0;
+
+bool IsPlaced(Entity e) {
+  return std::any_of(g_spawn.placed.begin(), g_spawn.placed.end(), [e](const Placed &p) { return p.e == e; });
+}
+
+void SpawnFail(int id, const std::string &why) {
+  g_spawn.failed.push_back({id, why});
+  while (g_spawn.failed.size() > SPAWN_FAILED) g_spawn.failed.pop_front();
+  Log("spawn " + std::to_string(id) + ": " + why);
+}
+
+void DeletePlaced(Placed &p) {
+  if (!DOES_ENTITY_EXIST(p.e)) return;
+  SET_ENTITY_AS_MISSION_ENTITY(p.e, TRUE, TRUE);
+  if (p.vehicle) DELETE_VEHICLE(&p.e);
+  else DELETE_OBJECT(&p.e);
+  if (p.e && DOES_ENTITY_EXIST(p.e)) SET_ENTITY_AS_NO_LONGER_NEEDED(&p.e);  // the game clears it once it can
+}
+
+void Despawn(int id) {
+  std::erase_if(g_spawn.asks, [id](const SpawnAsk &a) { return a.id == id; });
+  for (Placed &p : g_spawn.placed)
+    if (p.id == id) DeletePlaced(p);
+  std::erase_if(g_spawn.placed, [id](const Placed &p) { return p.id == id; });
+}
+
+void DespawnAll(const char *why) {
+  if (g_spawn.placed.empty() && g_spawn.asks.empty()) return;
+  for (Placed &p : g_spawn.placed) DeletePlaced(p);
+  Log("despawned " + std::to_string(g_spawn.placed.size()) + " placed (" + why + ")");
+  for (const SpawnAsk &a : g_spawn.asks) SET_MODEL_AS_NO_LONGER_NEEDED(a.model);
+  g_spawn.placed.clear();
+  g_spawn.asks.clear();
+}
+
+void SpawnMessage(const Message &m, double now) {
+  SpawnAsk a;
+  a.id = static_cast<int>(MsgNum(m, "id", 0));
+  if (a.id <= 0) a.id = g_spawn.next;
+  g_spawn.next = std::max(g_spawn.next, a.id + 1);
+  std::string model = MsgStr(m, "model");
+  a.model = model.rfind("0x", 0) == 0 ? static_cast<Hash>(std::strtoul(model.c_str(), nullptr, 16)) : GET_HASH_KEY(model.c_str());
+  a.at = {static_cast<float>(MsgNum(m, "x", NAN)), 0, static_cast<float>(MsgNum(m, "y", NAN)), 0, static_cast<float>(MsgNum(m, "z", NAN)), 0};
+  a.heading = static_cast<float>(MsgNum(m, "heading", 0));
+  a.frozen = MsgBool(m, "frozen"), a.hazards = MsgBool(m, "hazards"), a.engineOff = MsgBool(m, "engineOff");
+  a.t = now;
+  if (!std::isfinite(a.at.x) || !std::isfinite(a.at.y) || !std::isfinite(a.at.z)) return SpawnFail(a.id, "no place");
+  if (model.empty() || !IS_MODEL_IN_CDIMAGE(a.model)) return SpawnFail(a.id, "no model " + model);
+  if (g_spawn.placed.size() + g_spawn.asks.size() >= SPAWN_MAX) return SpawnFail(a.id, "too many placed");
+  for (const GatePlace &g : g_gates.list)
+    if (std::hypot(g.x - a.at.x, g.y - a.at.y) < g.r + SPAWN_GATE_M && std::fabs(g.z - a.at.z) < 10.0f)
+      return SpawnFail(a.id, "near gate " + std::to_string(g.id));
+  REQUEST_MODEL(a.model);
+  g_spawn.asks.push_back(a);
+}
+
+void StepSpawns(double now) {
+  for (size_t k = 0; k < g_spawn.asks.size();) {
+    SpawnAsk a = g_spawn.asks[k];
+    if (!HAS_MODEL_LOADED(a.model)) {
+      if (now - a.t > SPAWN_LOAD_S) {
+        g_spawn.asks.erase(g_spawn.asks.begin() + static_cast<long>(k));
+        SET_MODEL_AS_NO_LONGER_NEEDED(a.model);
+        SpawnFail(a.id, "model didn't load");
+      } else {
+        k++;
+      }
+      continue;
+    }
+    g_spawn.asks.erase(g_spawn.asks.begin() + static_cast<long>(k));
+    Placed p;
+    p.id = a.id, p.model = a.model, p.vehicle = IS_MODEL_A_VEHICLE(a.model) != 0;
+    if (p.vehicle) {
+      Vehicle v = CREATE_VEHICLE(a.model, a.at.x, a.at.y, a.at.z + 0.5f, a.heading, FALSE, FALSE, FALSE);
+      if (v) {
+        SET_ENTITY_AS_MISSION_ENTITY(v, TRUE, TRUE);
+        SET_VEHICLE_ON_GROUND_PROPERLY(v, 5.0f);
+        SET_VEHICLE_HAS_BEEN_OWNED_BY_PLAYER(v, FALSE);
+        SET_VEHICLE_DOORS_LOCKED(v, 2);
+        SET_VEHICLE_ENGINE_ON(v, !a.engineOff, TRUE, a.engineOff);
+        SET_VEHICLE_HANDBRAKE(v, TRUE);
+        SET_VEHICLE_INDICATOR_LIGHTS(v, 0, a.hazards);
+        SET_VEHICLE_INDICATOR_LIGHTS(v, 1, a.hazards);
+      }
+      p.e = v;
+    } else {
+      Entity o = CREATE_OBJECT(a.model, a.at.x, a.at.y, a.at.z + 0.2f, FALSE, FALSE, TRUE);
+      if (o) {
+        SET_ENTITY_AS_MISSION_ENTITY(o, TRUE, TRUE);
+        SET_ENTITY_HEADING(o, a.heading);
+        PLACE_OBJECT_ON_GROUND_PROPERLY(o);
+      }
+      p.e = o;
+    }
+    SET_MODEL_AS_NO_LONGER_NEEDED(a.model);
+    if (!p.e) {
+      SpawnFail(a.id, "creation failed");
+      continue;
+    }
+    if (a.frozen) FREEZE_ENTITY_POSITION(p.e, TRUE);
+    g_spawn.placed.push_back(p);
+    Log("spawn " + std::to_string(a.id) + ": " + HashKey(a.model) + (p.vehicle ? " vehicle" : " prop") + " at " + Vec(a.at) + " heading " + Num(a.heading) +
+        (a.frozen ? ", frozen" : "") + (a.hazards ? ", hazards" : "") + (a.engineOff ? ", engine off" : ""));
+  }
+}
+
+std::string SpawnState() {
+  std::erase_if(g_spawn.placed, [](const Placed &p) { return !DOES_ENTITY_EXIST(p.e); });  // a story reload clears the world
+  std::string list, failed;
+  char buf[160];
+  for (const Placed &p : g_spawn.placed) {
+    Vector3 q = GET_ENTITY_COORDS(p.e, FALSE);
+    snprintf(buf, sizeof(buf), "%s[%d,\"0x%08X\",%d,%.2f,%.2f,%.2f,%.1f]", list.empty() ? "" : ",", p.id, p.model, p.vehicle ? 1 : 0, q.x, q.y, q.z, GET_ENTITY_HEADING(p.e));
+    list += buf;
+  }
+  for (const auto &[id, why] : g_spawn.failed) {
+    std::string w = why;
+    std::erase(w, '"');
+    failed += (failed.empty() ? "[" : ",[") + std::to_string(id) + ",\"" + w + "\"]";
+  }
+  return "\"spawned\":{\"next\":" + std::to_string(g_spawn.next) + ",\"asks\":" + std::to_string(g_spawn.asks.size()) + ",\"p\":[" + list + "],\"f\":[" + failed + "]}";
+}
+
+// deletes cars of a model near the player's, other than the player's own: test leads left behind (never what spawn placed)
 void ClearModel(Hash model, float radius) {
   if (!g_veh.handle) return;
   Vector3 p = GET_ENTITY_COORDS(g_veh.handle, TRUE);
   for (int i = 0; i < 100; i++) {
     Vehicle v = GET_CLOSEST_VEHICLE(p.x, p.y, p.z, radius, model, 70);
-    if (!v || v == g_veh.handle) break;
+    if (!v || v == g_veh.handle || IsPlaced(v)) break;
     SET_ENTITY_AS_MISSION_ENTITY(v, TRUE, TRUE);
     DELETE_VEHICLE(&v);
   }
@@ -6175,6 +6331,11 @@ void HandleMessage(const Message &m, double now) {
       g_lead.loading = true;
       g_lead.t = now;
     }
+  } else if (type == "spawn") {
+    SpawnMessage(m, now);
+  } else if (type == "despawn") {
+    if (MsgBool(m, "all")) DespawnAll("asked");
+    else Despawn(static_cast<int>(MsgNum(m, "id", -1)));
   } else if (type == "leadspeed" && g_lead.driver && DOES_ENTITY_EXIST(g_lead.veh)) {
     // a new speed for the moving lead; near 0 it pulls up and waits, as in a queue
     float v = static_cast<float>(MsgNum(m, "v", g_lead.speed));
@@ -6454,6 +6615,11 @@ extern "C" __declspec(dllexport) void CoreTick() {
 
   bool connected = g_link.Connected();
   if (!connected) g_framesCmd = -1, g_connectedAt = now;
+  // what the driver placed is its own: a restarted bridge knows none of it
+  static bool wasConnected = false;
+  if (connected != wasConnected) DespawnAll(connected ? "the bridge connected" : "the bridge went");
+  wasConnected = connected;
+  StepSpawns(now);
   bool decided = g_framesCmd >= 0 || now - g_connectedAt >= FRAMES_GRACE;
   if (connected && decided && (g_framesCmd != 0) != g_frames) {
     g_frames = g_framesCmd != 0;
@@ -6622,6 +6788,7 @@ extern "C" __declspec(dllexport) void CoreShutdown() {
   ReleaseCamera();
   povlook::Shutdown();
   RemoveLead();
+  DespawnAll("shutdown");  // a reloaded core would not know them
   PlaySoundW(nullptr, nullptr, 0);  // its memory goes with this core
   if (g_noTraffic) TrafficSources(true);  // a reloaded core starts with traffic on
   script_hook::Uninstall();

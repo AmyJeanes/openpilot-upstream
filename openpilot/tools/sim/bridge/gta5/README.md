@@ -42,7 +42,9 @@ present hook, `camera forward=` moves the mount for the current car model (saved
 recolour the car (where its model allows), and `engage`, `indicator` and `cruise dir=down five=1` press those keys. For testing,
 `traffic on=0` clears and stops traffic (see [Varied scenes](#varied-scenes) for the scene commands), `lead dist=30 speed=0` places a car about that far ahead in the lane
 (`leadspeed v=` changes its speed, `remove=1` deletes it, `clear=<model>` any left behind) and the state then reports
-its true range, `gas secs=1` presses the gas as the driver would, the state's `vehicleAhead` is the range to the first
+its true range, `spawn id= model= x= y= z= heading= frozen=1 hazards=1 engineOff=1` sets a prop or a vehicle down there
+(never near a gate the `gates` command listed; the state's `spawned` lists them where they are now, and the last
+refusals) until `despawn id=` (or `all=1`), the link going or coming, or the core reloading, `gas secs=1` presses the gas as the driver would, the state's `vehicleAhead` is the range to the first
 vehicle straight ahead, and `GTA5_LOG=<file>` on terminal 2 records the game state and the controls sent, a JSON line
 each. `watch_views.py` shows the road and wide camera streams
 side by side, as openpilot gets them, outlining the part the driving model takes in. `GTA5_DEBUG=1` on terminal 2 prints the commanded and measured motion each second. The bridge keeps

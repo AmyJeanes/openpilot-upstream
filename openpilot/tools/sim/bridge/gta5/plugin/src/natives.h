@@ -102,6 +102,13 @@ inline void SET_ENTITY_AS_MISSION_ENTITY(Entity e, BOOL a, BOOL b) { Invoke(0xAD
 inline void FREEZE_ENTITY_POSITION(Entity e, BOOL t) { Invoke(0x428CA6DBD1094446, e, t); }
 inline void SET_ENTITY_VISIBLE(Entity e, BOOL on, BOOL unk) { Invoke(0xEA1C610A04DB6BBB, e, on, unk); }
 inline void SET_ENTITY_COLLISION(Entity e, BOOL on, BOOL keepPhysics) { Invoke(0x1A9205C1B9EE827F, e, on, keepPhysics); }
+// dynamic: the object has physics, so a car can push it
+inline Entity CREATE_OBJECT(Hash m, float x, float y, float z, BOOL net, BOOL scriptHost, BOOL dynamic) { return Invoke<Entity>(0x509D5878EB39E842, m, x, y, z, net, scriptHost, dynamic); }
+inline void DELETE_OBJECT(Entity *o) { Invoke(0x539E0AE3E6634B9F, o); }
+inline BOOL PLACE_OBJECT_ON_GROUND_PROPERLY(Entity o) { return Invoke<BOOL>(0x58A850EAEE20FAA3, o); }
+inline void SET_ENTITY_AS_NO_LONGER_NEEDED(Entity *e) { Invoke(0xB736A491E64A32CF, e); }
+// 1 unlocked, 2 locked
+inline void SET_VEHICLE_DOORS_LOCKED(Vehicle v, int state) { Invoke(0xB664292EAECF7FA6, v, state); }
 
 // objects and doors (gates, barrier arms). A door's hash is the one a script registered it under (ADD_DOOR_TO_SYSTEM)
 inline BOOL IS_ENTITY_STATIC(Entity e) { return Invoke<BOOL>(0x1218E6886D3D8327, e); }
