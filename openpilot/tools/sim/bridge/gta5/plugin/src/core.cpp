@@ -4659,6 +4659,30 @@ std::string DensityState() {
          ",\"scenario\":" + Num(d.scenario) + "}";
 }
 
+// The traffic setting is carried over a core reload in the game process's environment, so a rebuilt core keeps it
+// rather than coming up with traffic on and waiting for the bridge to turn it off again. The loader shuts the old core
+// down, starts the new one and ticks it with no frame between, and the first tick sets the sources off again.
+constexpr const char *TRAFFIC_ENV = "GTA5OP_TRAFFIC";
+
+void KeepTraffic() {
+  const Density &d = g_density;
+  char buf[160];
+  snprintf(buf, sizeof(buf), "%d %d %g %g %g %g %g", g_noTraffic ? 1 : 0, d.set ? 1 : 0, d.vehicles, d.random, d.parked, d.peds, d.scenario);
+  SetEnvironmentVariableA(TRAFFIC_ENV, buf);
+}
+
+void TakeTraffic() {
+  char buf[160];
+  DWORD n = GetEnvironmentVariableA(TRAFFIC_ENV, buf, sizeof(buf));
+  if (n == 0 || n >= sizeof(buf)) return;
+  int off = 0, set = 0;
+  Density d;
+  if (sscanf_s(buf, "%d %d %f %f %f %f %f", &off, &set, &d.vehicles, &d.random, &d.parked, &d.peds, &d.scenario) != 7) return;
+  d.set = set != 0;
+  g_noTraffic = off != 0, g_density = d;
+  if (g_noTraffic || d.set) Log(std::string("traffic ") + (g_noTraffic ? "off" : "on") + (d.set ? ", densities held" : "") + ", as the core before had it");
+}
+
 // "vehicle":{model (its hash, as gta5op.ini's keys), name, colours [primary, secondary, pearlescent, wheel], dirt, swaps,
 // loading (a swap waiting for its model), error (the last swap's)}
 std::string VehicleState(double now) {
@@ -6807,6 +6831,7 @@ extern "C" __declspec(dllexport) void CoreInit(const CoreHost *host) {
   else g_debug.kept = -1;
   Log("init: core " + CoreFile() + ", build " GTA5OP_BUILD ", bridge " + (g_cfg.bridge.empty() ? std::string("from ") + BRIDGE_FILE : g_cfg.bridge) + ", vfov " + Num(g_cfg.vfov) +
       ", lens " + (g_cfg.lens ? "on" : "off"));
+  TakeTraffic();
   g_link.Start(BridgeAddress, Log);
 }
 
@@ -7034,7 +7059,8 @@ extern "C" __declspec(dllexport) void CoreShutdown() {
   DespawnAll("shutdown");  // a reloaded core would not know them
   LampsReset();
   PlaySoundW(nullptr, nullptr, 0);  // its memory goes with this core
-  if (g_noTraffic) TrafficSources(true);  // a reloaded core starts with traffic on
+  KeepTraffic();
+  if (g_noTraffic) TrafficSources(true);  // for a core that does not take it up; one that does sets them off again before a frame passes
   script_hook::Uninstall();
   ortho::Shutdown();
   g_gps.on = false;  // the route goes with this core; a reloaded one starts from gps_route in the ini
