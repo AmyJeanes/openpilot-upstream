@@ -1635,11 +1635,11 @@ void DrawSpeed(double now) {
   }
 }
 
-// The map driver's indicator as a green arrow either side of the bottom of the screen ({"type": "ind", "side": ...},
+// The map driver's indicator as a small green arrow beside the speed and limit ({"type": "ind", "side": ...},
 // sent as it changes and every second), shown while the last is under IND_STALE s old: lit from the moment the side
 // changes, then flashing at IND_HZ. No native reads the car's own lamps' flash, so it keeps its own time.
 constexpr double IND_HZ = 1.5, IND_DUTY = 0.5, IND_STALE = 3.0;
-constexpr float IND_X = 0.075f, IND_Y = 0.875f;  // the arrows' middles: this far either side of the screen's middle, and down
+constexpr float IND_LX = 0.80f, IND_RX = 0.84f, IND_Y = 0.77f, IND_GROW = 0.45f;  // small, left of the speed and limit (DrawSpeed, right-aligned at 0.985)
 struct IndArrows {
   int side = 0;  // 0 none, 1 left, 2 right
   double since = 0, t = -1e9;
@@ -1660,9 +1660,9 @@ void DrawArrow(float x, float y, bool right, float grow, int r, int g, int b, in
 void DrawIndArrows(double now) {
   const IndArrows &k = g_indArrows;
   if (!k.side || now - k.t > IND_STALE || (g_shot.on && g_shot.hud) || std::fmod((now - k.since) * IND_HZ, 1.0) >= IND_DUTY) return;
-  float x = 0.5f + (k.side == 2 ? IND_X : -IND_X);
-  DrawArrow(x, IND_Y, k.side == 2, 1.18f, 0, 0, 0, 150);  // a dark edge, to stand out on a bright road
-  DrawArrow(x, IND_Y, k.side == 2, 1.0f, 70, 230, 90, 255);
+  float x = k.side == 2 ? IND_RX : IND_LX;
+  DrawArrow(x, IND_Y, k.side == 2, IND_GROW * 1.18f, 0, 0, 0, 150);  // a dark edge, to stand out on a bright road
+  DrawArrow(x, IND_Y, k.side == 2, IND_GROW, 70, 230, 90, 255);
 }
 
 // scales a 16-bit PCM WAV's samples in place; any other WAV plays as it is
