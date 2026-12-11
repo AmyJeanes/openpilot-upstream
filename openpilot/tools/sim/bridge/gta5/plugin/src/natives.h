@@ -107,6 +107,8 @@ inline Entity CREATE_OBJECT(Hash m, float x, float y, float z, BOOL net, BOOL sc
 inline void DELETE_OBJECT(Entity *o) { Invoke(0x539E0AE3E6634B9F, o); }
 inline BOOL PLACE_OBJECT_ON_GROUND_PROPERLY(Entity o) { return Invoke<BOOL>(0x58A850EAEE20FAA3, o); }
 inline void SET_ENTITY_AS_NO_LONGER_NEEDED(Entity *e) { Invoke(0xB736A491E64A32CF, e); }
+// a traffic light's drawn colour (0 green, 1 red, 2 amber, 3 the game's own again); the traffic is not told
+inline void SET_ENTITY_TRAFFICLIGHT_OVERRIDE(Entity e, int state) { Invoke(0x57C5DB656185EAC4, e, state); }
 // 1 unlocked, 2 locked
 inline void SET_VEHICLE_DOORS_LOCKED(Vehicle v, int state) { Invoke(0xB664292EAECF7FA6, v, state); }
 
