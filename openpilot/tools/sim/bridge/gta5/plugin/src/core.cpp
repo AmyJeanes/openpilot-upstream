@@ -3042,6 +3042,16 @@ static int ModelOrFault(Entity e, unsigned *model) {
   }
 }
 
+// Whether entity e rides on the car: attached to it, or to something attached to it (a mission's crate on the bed, a
+// towed trailer). Only for a handle found in the game's pools (HitKind's warning below).
+static bool OnCar(Entity e, Entity car) {
+  for (int up = 0; e && car && up < 4; up++) {
+    e = GET_ENTITY_ATTACHED_TO(e);
+    if (e == car) return true;
+  }
+  return false;
+}
+
 // What a ray's hit entity is: 3 an object, 2 a vehicle, 1 a ped, 0 the map, and its model for the first three. Told by
 // finding the handle in the game's pools, never by asking the game about the handle itself: the handle a probe gives
 // for a hit on the map is no script entity, and GET_ENTITY_TYPE on one faulted in the game and ended the script.
@@ -3487,12 +3497,15 @@ void Obstacles(double now) {
         u = std::clamp(((end.x - a.x) * dx + (end.y - a.y) * dy + (end.z - a.z) * dz) / l2, 0.0f, 1.0f);
         c = Vector3{a.x + dx * u, 0, a.y + dy * u, 0, a.z + dz * u, 0};
       }
+      unsigned model = 0;
+      int kind = hit ? HitKind(e, now, &model) : 0;
+      // what rides on the car is no hit: the capsules begin at the rear axle, so a load on the bed is met every round.
+      // The capsule still ends where it met it, so nothing past it counts as swept
+      if (kind && OnCar(e, v)) hit = FALSE;
       fresh.caps.push_back({a, c, radius[line], hit != FALSE, ray, round});
       if (!hit) continue;
       float along = normal.x * wx + normal.y * wy, across = std::fabs(normal.x * wy - normal.y * wx);
       if (normal.z <= OBST_FACE && across <= 2.0f * std::fabs(along)) fresh.met |= 1u << line;  // ground the capsule's underside grazed hides nothing either
-      unsigned model = 0;
-      int kind = HitKind(e, now, &model);
       // the hit's own place along the way, not the capsule's middle's: its round end reaches its radius past the
       // piece's end, up a rock step's face whose ground is the next piece's
       float s = sa + ((end.x - pax) * wx + (end.y - pay) * wy) * (sb - sa) / plen;
@@ -3881,7 +3894,7 @@ std::string Nearby(double now) {
   std::string list;
   for (int i = 0; i < count; i++) {
     Vehicle v = handles[i];
-    if (v == g_veh.handle || !DOES_ENTITY_EXIST(v)) continue;
+    if (v == g_veh.handle || !DOES_ENTITY_EXIST(v) || OnCar(v, g_veh.handle)) continue;  // (a trailer it tows, a car on its bed: the car's own)
     Vector3 q = GET_ENTITY_COORDS(v, TRUE);
     float dx = q.x - p.x, dy = q.y - p.y;
     if (dx * dx + dy * dy > far2) continue;
