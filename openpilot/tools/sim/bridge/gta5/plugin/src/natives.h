@@ -16,6 +16,7 @@ using BOOL = int;
 inline Ped PLAYER_PED_ID() { return Invoke<Ped>(0xD80958FC74E988A6); }
 inline int PLAYER_ID() { return Invoke<int>(0x4F8644AF03D0E0D6); }
 inline BOOL IS_PED_IN_ANY_VEHICLE(Ped p, BOOL atGetIn) { return Invoke<BOOL>(0x997ABD671D25CA0B, p, atGetIn); }
+inline BOOL IS_PED_HUMAN(Ped p) { return Invoke<BOOL>(0xB980061DA992779D, p); }
 inline Vehicle GET_VEHICLE_PED_IS_IN(Ped p, BOOL includeEntering) { return Invoke<Vehicle>(0x9A9112A0FE9A4713, p, includeEntering); }
 inline BOOL DOES_ENTITY_EXIST(Entity e) { return Invoke<BOOL>(0x7239B21A38F536BA, e); }
 inline Vector3 GET_ENTITY_COORDS(Entity e, BOOL alive) { return Invoke<Vector3>(0x3FEF770D40960D5A, e, alive); }

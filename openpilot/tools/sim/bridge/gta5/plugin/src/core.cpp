@@ -102,7 +102,7 @@ struct Config {
   bool handsFpAim = true;     // in first person, unarmed, aiming lets go of the whole hands pose (the gesture's hand is the left)
   bool sounds = true;         // the bridge's engage and disengage sounds
   float soundVolume = 0.5f;   // of their full scale
-  bool lampFix = true;        // traffic light lamps drawn in the colour of the entrance they face (LampsStep)
+  bool lampFix = false;        // traffic light lamps drawn in the colour of the entrance they face (LampsStep)
 };
 
 #ifndef GTA5OP_BUILD
@@ -324,6 +324,7 @@ bool g_engaged = false;
 struct Hud {
   float setKph = 0, limitKph = 0;
   bool metric = false, engaged = false;
+  std::string action, activity, rules, traffic;
   double t = -1e9;
 } g_hud;
 
@@ -492,7 +493,7 @@ void ReadConfig() {
   c.handsFpAim = num("hands_fp_aim", 1) != 0;
   c.sounds = num("sounds", 1) != 0;
   c.soundVolume = std::clamp(num("sound_volume", c.soundVolume), 0.0f, 1.0f);
-  c.lampFix = num("lamp_fix", 1) != 0;
+  c.lampFix = num("lamp_fix", 0) != 0;
   c.roadVfov = num("road_vfov", c.roadVfov);
   c.wideVfov = num("wide_vfov", c.wideVfov);
   g_cfg = c;
@@ -1629,9 +1630,19 @@ void DrawSpeed(double now) {
   // the road's posted limit, where whoever drives gives one (the map driver)
   std::string limit = fresh && g_hud.limitKph > 0 ? "LIMIT " + std::to_string(static_cast<int>(std::lround(g_hud.limitKph * (g_hud.metric ? 1.0f : 0.621371f)))) + "   " : "";
   DrawText(limit + "SET " + set, 0.985f, 0.795f, 0.55f, 200, 200, 200);
+  float row = 0.835f;
+  if (fresh && g_hud.engaged && !g_hud.action.empty()) {
+    DrawText(g_hud.action, 0.985f, row, 0.52f, 255, 255, 255);
+    row += 0.029f;
+    for (const std::string *line : {&g_hud.activity, &g_hud.rules, &g_hud.traffic}) {
+      if (line->empty()) continue;
+      DrawText(*line, 0.985f, row, 0.40f, 205, 205, 205);
+      row += 0.022f;
+    }
+  }
   if (now < g_event.until) {
-    double fade = std::min(1.0, (g_event.until - now) / EVENT_FADE);
-    DrawText(g_event.text, 0.985f, 0.835f, 0.45f, 200, 200, 200, static_cast<int>(255 * fade));
+    const double fade = std::min(1.0, (g_event.until - now) / EVENT_FADE);
+    DrawText(g_event.text, 0.985f, row + 0.005f, 0.43f, 230, 230, 230, static_cast<int>(255 * fade));
   }
 }
 
@@ -1980,6 +1991,9 @@ struct PlanLine {
   std::vector<std::vector<float>> mapZ;                  // each line's heights as the driver sent them, before the ground probe
   std::vector<P3> way;                                   // the line ahead the car would follow, however short the plan (not drawn: the rays')
   std::vector<float> wayZ;                               // and its heights as sent
+  uint32_t selectedLight = 0;
+  float lightX = 0, lightY = 0;
+  bool lightFilter = false;
   double t = -1e9;
 } g_plan;
 constexpr double PLAN_STALE = 0.6;
@@ -2426,6 +2440,9 @@ int DrawDashed(const std::vector<P3> &pts, float lift, int r, int g, int b, int 
   return used;
 }
 
+int DrawLampCandidates(const DebugView &view, float lift, int budget);
+void DrawLampHeads(const DebugView &view, double now);
+
 // Draws the bridge's lines on the player's frames: each kind as a strip of its own width and colour on the ground
 // (DrawStrip, GroundStep), or with thin as 1-px lines, and the next turn and the lane count flags as markers.
 void DrawDebug(double now) {
@@ -2534,6 +2551,10 @@ void DrawDebug(double now) {
       budget -= DrawStrip(kind == 'V' && g_veh.handle ? PinnedPlan(pts) : pts, s, s.width * d.width, s.lift + lift, view, budget);
     }
     d.alpha = translucent;
+  }
+  if (has('V')) {
+    budget -= DrawLampCandidates(view, lift, budget);
+    DrawLampHeads(view, now);
   }
   if (d.level == 4) DrawRays(now);
   d.polys = g_debugPolys = d.maxPolys - budget;
@@ -3838,7 +3859,7 @@ void DrawRays(double now) {
 // way, g], ...]: every hit with what was hit and how its surface faces; "swept":[[x0, y0, x1, y1, r, ray, round], ...]: what
 // each capsule looked at; "obstPlan": 2 while they sweep the way ahead the driver sends, 1 its plan line, 0 the car's arc;
 // "objs": the props of the game's object pool round the car (ObjsNearby); each driven vehicle's 13th field is the game
-// AI's own plan for it (AiPlan), 0 where it is not read
+// AI's own plan for it (AiPlan), 0 where it is not read; then [world x, y, z, local min z, local max z].
 std::string ObjsNearby(double now, const Vector3 &at);
 bool LightCopy(void *dst, uintptr_t src, size_t n);
 
@@ -3912,7 +3933,7 @@ std::string Nearby(double now) {
   static std::string out;
   static double next = 0;
   if (now < next || !g_veh.handle) return out;
-  next = now + 0.1;
+  next = std::max(next + 0.1, now + 0.09);
   static VehicleHandles handles;
   int count = AllVehicles(handles);
   static std::unordered_map<Hash, std::pair<Vector3, Vector3>> bounds;
@@ -3952,9 +3973,13 @@ std::string Nearby(double now) {
     Ped driver = GET_PED_IN_VEHICLE_SEAT(v, -1, FALSE);
     bool driven = driver && DOES_ENTITY_EXIST(driver) && !IS_PED_DEAD_OR_DYING(driver, TRUE);
     if (!list.empty()) list += ",";
-    list += "[" + num(rel.x) + "," + num(rel.y) + "," + num(WrapDeg(GET_ENTITY_HEADING(v) - heading)) + "," + num(vx) + "," + num(vy) + "," +
+    const float yaw = GET_ENTITY_HEADING(v);
+    const Vector3 rotation = GET_ENTITY_ROTATION(v, 2);
+    list += "[" + num(rel.x) + "," + num(rel.y) + "," + num(WrapDeg(yaw - heading)) + "," + num(vx) + "," + num(vy) + "," +
             num(mn.x) + "," + num(mx.x) + "," + num(mn.y) + "," + num(mx.y) + "," + (driven ? "1" : "0") + "," + std::to_string(v) + "," +
-            (driven && IS_VEHICLE_STOPPED_AT_TRAFFIC_LIGHTS(v) ? "1" : "0") + "," + (driven ? AiPlan(v, q) : std::string("0")) + "]";
+            (driven && IS_VEHICLE_STOPPED_AT_TRAFFIC_LIGHTS(v) ? "1" : "0") + "," + (driven ? AiPlan(v, q) : std::string("0")) +
+            ",[" + Num(q.x) + "," + Num(q.y) + "," + Num(q.z) + "," + num(mn.z) + "," + num(mx.z) + "," +
+            num(yaw) + "," + Num(vel.x) + "," + Num(vel.y) + "," + num(rotation.y) + "," + num(rotation.x) + "]]";
   }
   static VehicleHandles peds;
   count = AllPeds(peds);
@@ -3973,9 +3998,23 @@ std::string Nearby(double now) {
     Vector3 vel = GET_ENTITY_VELOCITY(ped);
     float vx = vel.x * std::cos(h) + vel.y * std::sin(h), vy = -vel.x * std::sin(h) + vel.y * std::cos(h);
     if (!pedList.empty()) pedList += ",";
-    pedList += "[" + num(rel.x) + "," + num(rel.y) + "," + num(vx) + "," + num(vy) + "," + num(q.z) + "]";
+    pedList += "[" + num(rel.x) + "," + num(rel.y) + "," + num(vx) + "," + num(vy) + "," + num(q.z) + ",[" +
+               std::to_string(ped) + "," + Num(q.x) + "," + Num(q.y) + "," + Num(q.z) + "," +
+               num(GET_ENTITY_HEADING(ped)) + "," + Num(vel.x) + "," + Num(vel.y);
+    if (!IS_PED_HUMAN(ped)) {
+      static const Hash birds[] = {GET_HASH_KEY("A_C_CROW"), GET_HASH_KEY("A_C_PIGEON"), GET_HASH_KEY("A_C_SEAGULL"),
+                                   GET_HASH_KEY("A_C_CORMORANT"), GET_HASH_KEY("A_C_CHICKENHAWK"), GET_HASH_KEY("A_C_HEN")};
+      const Hash model = GET_ENTITY_MODEL(ped);
+      const auto [mn, mx] = boundsOf(model);
+      const bool bird = std::find(std::begin(birds), std::end(birds), model) != std::end(birds);
+      pedList += std::string(bird ? ",2,[" : ",1,[") + Num(mn.x) + "," + Num(mx.x) + "," + Num(mn.y) + "," +
+                 Num(mx.y) + "," + Num(mn.z) + "," + Num(mx.z) + "]";
+    }
+    pedList += "]]";
   }
-  out = "\"nearby\":{\"dims\":[" + num(ownMin.x) + "," + num(ownMax.x) + "," + num(ownMin.y) + "," + num(ownMax.y) + "],\"ahead\":" +
+  char sampleTime[32];
+  snprintf(sampleTime, sizeof(sampleTime), "%.3f", now);
+  out = std::string("\"nearby\":{\"t\":") + sampleTime + ",\"dims\":[" + num(ownMin.x) + "," + num(ownMax.x) + "," + num(ownMin.y) + "," + num(ownMax.y) + "],\"ahead\":" +
         num(NEARBY_AHEAD) + ",\"side\":" + num(NEARBY_SIDE_AHEAD) + ",\"v\":[" + list + "],\"p\":[" + pedList + "],\"obst\":[" +
         ObstNearby(g_veh.handle) + "],\"obstAhead\":" + num(OBST_AHEAD) + ",\"rise\":[" + g_obstRise + "],\"rays\":[" + g_obstRays + "],\"swept\":[" + g_obstSwept + "],\"ground\":[" + g_obstGround + "],\"obstPlan\":" + std::to_string(g_obstPlan) + ",\"objs\":[" + ObjsNearby(now, p) + "]}";
   return out;
@@ -4022,9 +4061,11 @@ std::string Witness(double now) {
     if (dx * dx + dy * dy > WITNESS_M * WITNESS_M) continue;
     Ped driver = GET_PED_IN_VEHICLE_SEAT(v, -1, FALSE);
     if (!driver || !DOES_ENTITY_EXIST(driver) || IS_PED_DEAD_OR_DYING(driver, TRUE)) continue;
-    char buf[112];
-    snprintf(buf, sizeof(buf), "%s[%d,%.1f,%.1f,%.1f,%.1f,%.1f,%d]", list.empty() ? "" : ",", v, q.x, q.y, q.z, GET_ENTITY_HEADING(v),
-             GET_ENTITY_SPEED(v), IS_VEHICLE_STOPPED_AT_TRAFFIC_LIGHTS(v) ? 1 : 0);
+    const Vector3 rotation = GET_ENTITY_ROTATION(v, 2), velocity = GET_ENTITY_VELOCITY(v);
+    char buf[208];
+    snprintf(buf, sizeof(buf), "%s[%d,%.2f,%.2f,%.2f,%.1f,%.2f,%d,[%.1f,%.1f,%.2f,%.2f]]", list.empty() ? "" : ",",
+             v, q.x, q.y, q.z, GET_ENTITY_HEADING(v), GET_ENTITY_SPEED(v), IS_VEHICLE_STOPPED_AT_TRAFFIC_LIGHTS(v) ? 1 : 0,
+             rotation.x, rotation.y, velocity.x, velocity.y);
     list += buf;
   }
   char head[80];
@@ -4312,7 +4353,9 @@ struct LightPhases {
 struct LampEntrance {
   uint32_t addr;                  // the path node, region | index << 16
   float x, y, z, tx, ty, cx, cy;  // the node; the way its traffic goes into the junction (a unit vector); the junction's centre
-  int colour;
+  int colour, filter;
+  bool hasFilter;
+  int plainGroup;
 };
 std::vector<LampEntrance> g_lampEnts;
 int g_lampSeq = 0;  // counts the reads that changed g_lampEnts
@@ -4381,6 +4424,7 @@ std::string LightsState(double now) {
       // junction's other entrances have no phase set (their bits change at random)
       LightNode n;
       bool stop = ReadLightNode(addr, n) && ((n.f20 >> 11) & 0x1f) == 15;
+      int plainGroup = stop && tmpl < 0 ? LightGroup(n) : 0;
       if (stop && allRed) {
         colour = filter = LIGHT_RED;
       } else if (stop && tmpl >= 0) {
@@ -4403,9 +4447,9 @@ std::string LightsState(double now) {
           if (late >= 0) fhi = now0 + (extended ? 0.0f : LIGHT_EXTEND_S) + late;
         }
       } else if (stop) {
-        int group = LightGroup(n), ms = -1;
-        if (group) {
-          colour = filter = PlainLight(group, t, ped, ms);
+        int ms = -1;
+        if (plainGroup) {
+          colour = filter = PlainLight(plainGroup, t, ped, ms);
           if (ms >= 0) change = ms / 1000.0f / (scale != 0 ? scale : 1.0f), exact = 1;
           if (colour != LIGHT_RED) after = LIGHT_RED;
         }
@@ -4419,7 +4463,7 @@ std::string LightsState(double now) {
         float tx = -LightAt<float>(en, 0x10), ty = -LightAt<float>(en, 0x14), len = std::hypot(tx, ty);
         float ox = cx - x, oy = cy - y, olen = std::hypot(ox, oy);
         if (!(len > 0.8f && len < 1.2f) || (olen > 1.0f && tx * ox + ty * oy <= 0)) tx = ox, ty = oy, len = olen;
-        if (len > 0.01f) ents.push_back({addr, x, y, z, tx / len, ty / len, cx, cy, colour});
+        if (len > 0.01f) ents.push_back({addr, x, y, z, tx / len, ty / len, cx, cy, colour, filter, tmpl >= 0 && lt >= 0 && lt != a, plainGroup});
       }
       char ch[24] = "null";
       if (change > -0.5f) snprintf(ch, sizeof(ch), "%.2f", std::max(change, 0.0f));  // a timer just run out is a little under 0
@@ -4430,8 +4474,8 @@ std::string LightsState(double now) {
       if (fchange >= 0) snprintf(fc, sizeof(fc), "%.2f", fchange);
       if (flo >= 0) snprintf(fl, sizeof(fl), "%.2f", flo);
       if (fhi >= 0) snprintf(fh, sizeof(fh), "%.2f", fhi);
-      snprintf(buf, sizeof(buf), "%s[%.1f,%.1f,%.1f,%u,%u,%d,%s,%d,%d,%s,%s,%s,%s,%s,%s]", e ? "," : "", x, y, z, addr & 0xffff, addr >> 16, colour, ch,
-               exact, filter, nx, cl, chi, fc, fl, fh);
+      snprintf(buf, sizeof(buf), "%s[%.1f,%.1f,%.1f,%u,%u,%d,%s,%d,%d,%s,%s,%s,%s,%s,%s,%d]", e ? "," : "", x, y, z, addr & 0xffff, addr >> 16, colour, ch,
+               exact, filter, nx, cl, chi, fc, fl, fh, tmpl >= 0 && lt >= 0 && lt != a);
       list += buf;
     }
     snprintf(buf, sizeof(buf), "],%d,%.2f]", cars, LIGHT_AMBER_S / (tmpl < 0 && scale > 0.01f ? scale : 1.0f));
@@ -4462,48 +4506,73 @@ void RecordLights(double now, const std::string &lights, const std::string &witn
   fclose(f);
 }
 
-// Traffic light lamps shown as the traffic they face obeys. The game draws a lamp in the colour of an entrance of the
-// junction it ties the lamp to by its place, and at some junctions that is a crossing road's (the prop_traffic_01b at
-// (-1063, -1304) faces node 429:403 and shows 429:395), so the camera can see a red that the cars there do not heed. Each
-// lamp within LAMP_NEAR m of the player is given the colour of the entrance it faces by SET_ENTITY_TRAFFICLIGHT_OVERRIDE,
-// which changes only what is drawn. The entrance it faces is the nearest (LAMP_TURN_M: and most squarely faced) in the
-// lights block whose traffic goes the way its drivers look (model heading + 90 deg, within LAMP_COS), with the lamp on past the node within LAMP_BEHIND..LAMP_AHEAD
-// m and LAMP_ACROSS m to the side, the junction's centre ahead of the node and within LAMP_CENTRE m of the lamp; LAMP_PINS
-// holds lamps to a node whatever that finds. A lamp with no entrance found, or none in the block now, is the game's own.
-// The state carries "lamps":{on, l: [[x, y, model, region, index, colour, set, pinned, other], ...]}: the entrance shown
-// (-1, -1 none) and its colour (the lights block's numbers), the override given (0 green, 1 red, 2 amber, -1 none),
-// whether pinned, and other: a junction with lights other than the entrance's has its centre nearer the lamp, so the game
-// likely ties the lamp to that one (what the 429:403 lamp has; a lead for finding more lamps the game draws wrong).
+// Traffic light lamps matched to the approaches their signal heads face. The game can draw a lamp in a crossing road's
+// colour (at J94, the lamp facing 429:403 shows 429:395). Report matches even with lamp_fix off so they can be checked
+// before enabling SET_ENTITY_TRAFFICLIGHT_OVERRIDE. An ambiguous or missing match keeps the game's colour.
+// State: "lamps":{on, l: [[x, y, model, region, index, colour, set, pinned, other], ...]}. x and y mark the pole,
+// region and index identify the matched entrance (-1, -1 none), colour is the entrance's colour from the lights block,
+// and set is the override given (0 green, 1 red, 2 amber, -1 none). other marks a nearer junction centre.
+// An optional final list on an ambiguous pole gives the competing [region, index] pairs.
+// read: [pole x, y, z, matched region, index, expected colour, stable mismatch, [[head x, y, z, colour, bound region, index], ...]].
 constexpr float LAMP_NEAR = 120.0f, LAMP_COS = 0.94f, LAMP_BEHIND = 6.0f, LAMP_AHEAD = 55.0f, LAMP_ACROSS = 22.0f, LAMP_UP = 8.0f, LAMP_CENTRE = 45.0f;
-constexpr float LAMP_TURN_M = 100.0f;  // an entrance counts as this many m further per unit of 1 - cos(the angle it is faced at): 2.6 m at 13 deg
+constexpr float LAMP_QUEUE_M = 8.0f, LAMP_NEAR_VIEW_M = 10.0f, LAMP_VIEW_COS = 0.7071f;
+constexpr float LAMP_TURN_M = 100.0f, LAMP_MARGIN_M = 4.0f;  // penalise direction mismatch and require a clear best approach
 constexpr double LAMP_FIND = 1.0;  // s between walks of the object pool for lamps
-const char *const LAMP_MODELS[] = {"prop_traffic_01a", "prop_traffic_01b", "prop_traffic_01d", "prop_traffic_03a"};
+struct LampModel {
+  const char *name;
+  float headX;
+};
+// The stock signal lenses face local -Y. Match at the middle of the vehicle signal heads, which may be several metres
+// along the arm from the pole (from the traffic_light bones in the stock v_traffic_lights models).
+constexpr LampModel LAMP_MODELS[] = {
+    {"prop_traffic_01a", -2.29f}, {"prop_traffic_01b", -4.69f}, {"prop_traffic_01d", -6.11f}, {"prop_traffic_03a", -0.35f},
+};
 
 struct LampPin {
   float x, y;         // the lamp, within 2 m
-  int region, index;  // its node; region -1: left to the game
+  int model, region, index;  // its model and node; region -1: left to the game
 };
 const LampPin LAMP_PINS[] = {
-    {-1063.1f, -1304.3f, 429, 403},  // eastbound into junction 94; the game shows the crossing road's 429:395
+    {-1063.1f, -1304.3f, 1, 429, 403},  // eastbound into junction 94; the game shows the crossing road's 429:395
 };
+
+struct LampHead {
+  P3 pos;
+  uint32_t source, target;  // the renderer's binding and the entrance this head serves
+  float cx, cy;             // the target's junction centre
+  int colour, expected;
+  bool filter, mismatch;
+  std::vector<uint32_t> sharedApproach;
+};
+
+struct LampHeadCheck {
+  uint64_t key = 0;
+  double since = 0;
+};
+
+constexpr int LAMP_HEAD_SLOTS = 7;  // slot 4 is the pedestrian signal
 
 struct Lamp {
   Entity e = 0;
   int model = 0;                    // index in LAMP_MODELS
   float x = 0, y = 0, z = 0;
-  float dx = 0, dy = 0;             // the way the drivers who see it go
+  float headX = 0, headY = 0;       // world position of the signal heads in plan view
+  float dx = 0, dy = 0;             // away from the drivers who see the lenses
   int pin = -1;                     // index in LAMP_PINS
   int set = -1;                     // the override given: 0 green, 1 red, 2 amber; -1 none
   uint32_t addr = 0;                // the entrance shown, 0 none
   int colour = LIGHT_NONE;
   bool other = false, found = false;
+  std::vector<LampHead> heads;
+  std::array<LampHeadCheck, LAMP_HEAD_SLOTS> headChecks{};
 };
 
 struct Lamps {
-  bool on = true;  // the ini's lamp_fix, or the lamps command
+  bool on = false;  // the ini's lamp_fix, or the lamps command
   double nextFind = 0;
   int seq = -1;
   std::vector<Lamp> list;
+  std::vector<std::vector<P3>> candidateMarks;
   std::string state = "\"lamps\":{\"on\":0,\"l\":[]}";
 } g_lamps;
 
@@ -4516,13 +4585,14 @@ void LampOverride(Lamp &l, int set) {
 void LampsReset() {
   for (Lamp &l : g_lamps.list) LampOverride(l, -1);
   g_lamps.list.clear();
+  g_lamps.candidateMarks.clear();
   g_lamps.seq = -1;
 }
 
 void FindLamps(const Vector3 &me) {
   static Hash hashes[std::size(LAMP_MODELS)] = {};
   if (!hashes[0])
-    for (size_t i = 0; i < std::size(LAMP_MODELS); i++) hashes[i] = GET_HASH_KEY(LAMP_MODELS[i]);
+    for (size_t i = 0; i < std::size(LAMP_MODELS); i++) hashes[i] = GET_HASH_KEY(LAMP_MODELS[i].name);
   static ObjectHandles handles;
   int n = AllObjects(handles);
   std::vector<Lamp> &list = g_lamps.list;
@@ -4543,10 +4613,14 @@ void FindLamps(const Vector3 &me) {
     if (it != list.end()) list.erase(it);  // a handle given to another object
     Lamp l;
     l.e = handles[i], l.model = model, l.x = p.x, l.y = p.y, l.z = p.z, l.found = true;
-    float d = (GET_ENTITY_HEADING(l.e) + 90.0f) * DEG;
-    l.dx = -std::sin(d), l.dy = std::cos(d);
+    const float headX = LAMP_MODELS[model].headX;
+    Vector3 head = GET_OFFSET_FROM_ENTITY_IN_WORLD_COORDS(l.e, headX, 0.0f, 0.0f);
+    Vector3 ahead = GET_OFFSET_FROM_ENTITY_IN_WORLD_COORDS(l.e, headX, 1.0f, 0.0f);
+    l.headX = head.x, l.headY = head.y;
+    float dx = ahead.x - head.x, dy = ahead.y - head.y, len = std::hypot(dx, dy);
+    if (len > 0.01f) l.dx = dx / len, l.dy = dy / len;
     for (size_t k = 0; k < std::size(LAMP_PINS) && l.pin < 0; k++)
-      if (std::hypot(LAMP_PINS[k].x - p.x, LAMP_PINS[k].y - p.y) < 2.0f) l.pin = static_cast<int>(k);
+      if (model == LAMP_PINS[k].model && std::hypot(LAMP_PINS[k].x - p.x, LAMP_PINS[k].y - p.y) < 2.0f) l.pin = static_cast<int>(k);
     list.push_back(l);
   }
   for (Lamp &l : list)
@@ -4554,64 +4628,337 @@ void FindLamps(const Vector3 &me) {
   std::erase_if(list, [](const Lamp &l) { return !l.found; });
 }
 
-// the entrance lamp l faces, or nullptr; other: another junction with lights has its centre nearer the lamp
-const LampEntrance *LampFaces(const Lamp &l, bool &other) {
+// The stock renderer looks up a traffic extension on the prop and another on its model. Guard the exact
+// lookup call sites and colour-mask read before using the 15 Sep Enhanced layout.
+bool LampRenderLayout(uintptr_t exe) {
+  constexpr uint8_t lookups[] = {
+      0x48, 0x8d, 0x4d, 0x08, 0x8b, 0x15, 0xe5, 0x52, 0x35, 0x03, 0xe8, 0x1c, 0x2c, 0xc2, 0xff,
+      0x48, 0x85, 0xc0, 0x0f, 0x84, 0x93, 0x06, 0x00, 0x00, 0x49, 0x89, 0xc6, 0x49, 0x8d, 0x4d, 0x10,
+      0x8b, 0x15, 0x12, 0x13, 0x36, 0x03, 0xe8, 0x01, 0x2c, 0xc2, 0xff,
+  };
+  constexpr uint8_t mask[] = {0x42, 0x0f, 0xb6, 0x4c, 0x21, 0x31, 0x41, 0x0f, 0x44, 0xd1, 0x85, 0xca};
+  uint8_t a[sizeof(lookups)], b[sizeof(mask)];
+  return LightCopy(a, exe + 0x13ca3b5, sizeof(a)) && !std::memcmp(a, lookups, sizeof(a)) &&
+         LightCopy(b, exe + 0x13ca9e9, sizeof(b)) && !std::memcmp(b, mask, sizeof(b)) &&
+         LightExeData(exe + 0x471f6a4, 4) && LightExeData(exe + 0x472b6ec, 4);
+}
+
+using LampLookup = uintptr_t (*)(uintptr_t, uint32_t);
+
+uintptr_t GuardedLampLookup(LampLookup lookup, uintptr_t container, uint32_t type) {
+  __try {
+    return lookup(container, type);
+  } __except (LightReadFault(GetExceptionInformation())) {
+    return 0;
+  }
+}
+
+bool ReadLampExtensions(Entity entity, uint8_t (&prop)[0x38], uint8_t (&model)[0x10]) {
+  using BaseFn = uint8_t *(*)(int);
+  static const auto exe = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
+  static const bool layout = LampRenderLayout(exe);
+  static const auto base = reinterpret_cast<BaseFn>(
+      GetProcAddress(GetModuleHandleW(L"ScriptHookV.dll"), "?getScriptHandleBaseAddress@@YAPEAEH@Z"));
+  if (!layout || !base) return false;
+  const auto lookup = reinterpret_cast<LampLookup>(exe + 0xfecfe0);
+  const auto addr = reinterpret_cast<uintptr_t>(base(entity));
+  uint32_t flags, propType, modelType;
+  uintptr_t modelInfo = 0;
+  if (!addr || !LightCopy(&flags, addr + 0xc0, sizeof(flags)) || (flags & 1) || ((flags >> 23) & 3) != 3 ||
+      !LightCopy(&modelInfo, addr + 0x20, sizeof(modelInfo)) || !modelInfo ||
+      !LightCopy(&propType, exe + 0x472b6ec, sizeof(propType)) ||
+      !LightCopy(&modelType, exe + 0x471f6a4, sizeof(modelType))) return false;
+  const uintptr_t propExt = GuardedLampLookup(lookup, addr + 0x10, propType);
+  const uintptr_t modelExt = GuardedLampLookup(lookup, modelInfo + 8, modelType);
+  return LightCopy(prop, propExt, sizeof(prop)) && LightCopy(model, modelExt, sizeof(model));
+}
+
+// The same renderer has one phase for a ball and may use a second for a filter. The per-head
+// selector opts out of the filter. A missing filter phase falls back to the ball.
+int TemplateHeadColour(const uint8_t *j, const uint8_t *entrance, bool useBall, bool &filter) {
+  const uint32_t flags = LightAt<uint32_t>(entrance, 0x20);
+  const int ballPhase = int((flags >> 8) & 15), filterPhase = int((flags >> 12) & 15);
+  const int phases = LightAt<int32_t>(j, 0x800), active = LightAt<int32_t>(j, 0x804);
+  const float left = LightAt<float>(j, 0x808);
+  filter = !useBall && filterPhase != 15 && filterPhase != ballPhase;
+  const int phase = filter ? filterPhase : ballPhase;
+  if (active < 0 || active >= phases || phase >= 8 || phase >= phases || !std::isfinite(left)) return LIGHT_NONE;
+  const bool allRed = j[0x884] && (j[0x886] || !j[0x887]);
+  return allRed || active != phase ? LIGHT_RED : left < LIGHT_AMBER_S ? LIGHT_AMBER : LIGHT_GREEN;
+}
+
+bool SamePlainApproach(const LampEntrance &a, const LampEntrance &b) {
+  return a.plainGroup > 0 && a.plainGroup == b.plainGroup &&
+         std::hypot(a.cx - b.cx, a.cy - b.cy) < 0.2f && std::fabs(a.z - b.z) < 1.5f &&
+         std::hypot(a.x - b.x, a.y - b.y) <= 8.0f && a.tx * b.tx + a.ty * b.ty >= LAMP_COS;
+}
+
+void ReadLampHeads(Lamp &l, const LampEntrance &faced, double now) {
+  std::array<LampHeadCheck, LAMP_HEAD_SLOTS> checks{};
+  checks.swap(l.headChecks);
+  const auto &g = g_lightGlobals;
+  if (!g.junctions || !g.clock) return;
+  uint8_t prop[0x38], model[0x10];
+  if (!ReadLampExtensions(l.e, prop, model) || !prop[0x2a] || prop[0x28] >= LIGHT_SLOTS || model[0xf] > 8) return;
+  const uint8_t *j = g.junctions + prop[0x28] * JUNCTION_SIZE;
+  const int entrances = LightAt<int32_t>(j, 0x7f8), tmpl = LightAt<int32_t>(j, 0x81c);
+  if (LightAt<int32_t>(j, 0x7d4) <= 0 || entrances < 1 || entrances > LIGHT_ENTRANCES || tmpl < -1) return;
+  const float cx = LightAt<float>(j, 0x7a0), cy = LightAt<float>(j, 0x7a4);
+  uint32_t t = 0;
+  if (tmpl == -1) {
+    const float scale = LightAt<float>(j, 0x810);
+    if (!std::isfinite(scale) || scale <= 0 || scale > 1000) return;
+    t = static_cast<uint32_t>(LightAt<int32_t>(j, 0x80c)) + *g.clock;
+    if (scale != 1.0f) t = static_cast<uint32_t>(static_cast<int64_t>(static_cast<float>(t) * scale));
+  }
+
+  for (int head = 0; head < std::min<int>(model[0xf], LAMP_HEAD_SLOTS); head++) {
+    const int entrance = prop[0x18 + 2 * head], bone = model[8 + head];
+    if (head == 4 || entrance >= entrances || bone == 0xff) continue;
+    const uint8_t *en = j + entrance * ENTRANCE_SIZE;
+    const uint32_t source = LightAt<uint32_t>(en, 0x18);
+    bool filter = false;
+    int colour = LIGHT_NONE;
+    if (tmpl >= 0) {
+      colour = TemplateHeadColour(j, en, prop[0x19 + 2 * head] != 0, filter);
+    } else {
+      LightNode n;
+      if (!ReadLightNode(source, n)) continue;
+      const uint32_t special = (n.f20 >> 11) & 0x1f;
+      if (special != 15 && special != 16) continue;
+      const int group = LightGroup(n);
+      if (!group) continue;
+      int ms;
+      colour = special == 16 ? LIGHT_AMBER : PlainLight(group, t, j[0x888] != 0, ms);
+    }
+    if (colour == LIGHT_NONE) continue;
+    const int mask = colour == LIGHT_RED ? 4 : colour == LIGHT_AMBER ? 2 : 1;
+    if (prop[0x31 + head] & mask) continue;
+
+    Vector3 pos = GET_WORLD_POSITION_OF_ENTITY_BONE(l.e, bone);
+    const uintptr_t matrices = LightAt<uintptr_t>(prop, 8);
+    if (prop[0x30] && matrices) {
+      float translation[3];
+      if (LightCopy(translation, matrices + 0x40 * head + 0x30, sizeof(translation)))
+        pos.x = translation[0], pos.y = translation[1], pos.z = translation[2];
+    }
+    const float dz = pos.z - l.z;
+    if (!(dz > 1.0f && dz < 10.0f && std::hypot(pos.x - l.x, pos.y - l.y) < 14.0f)) continue;
+
+    // A mast can serve a separate turn entrance alongside the main approach. Use that entrance only
+    // within the same junction and direction, so a wrong binding across the junction still disagrees.
+    const LampEntrance *target = &faced;
+    if (tmpl < 0 && std::hypot(cx - faced.cx, cy - faced.cy) < 0.2f) {
+      for (const LampEntrance &entry : g_lampEnts)
+        if (entry.addr == source && SamePlainApproach(faced, entry)) {
+          target = &entry;
+          break;
+        }
+    } else if (tmpl >= 0 && std::hypot(cx - faced.cx, cy - faced.cy) < 0.2f) {
+      for (const LampEntrance &turn : g_lampEnts)
+        if (turn.addr == source && std::hypot(turn.cx - faced.cx, turn.cy - faced.cy) < 0.2f &&
+            std::hypot(turn.x - faced.x, turn.y - faced.y) < 20.0f && turn.tx * faced.tx + turn.ty * faced.ty >= LAMP_COS) {
+          target = &turn;
+          break;
+        }
+    }
+    const int expected = filter ? (target->hasFilter ? target->filter : LIGHT_NONE) : target->colour;
+    const uint64_t key = expected && expected != colour ? (static_cast<uint64_t>(target->addr) << 8) | (expected << 4) | colour : 0;
+    l.headChecks[head] = {key, key && key == checks[head].key ? checks[head].since : now};
+    const bool mismatch = key && now - l.headChecks[head].since >= 0.7;
+    LampHead &headRead = l.heads.emplace_back(LampHead{{pos.x, pos.y, pos.z}, source, target->addr,
+                                                       target->cx, target->cy, colour, expected, filter, mismatch, {}});
+    if (!filter && target->plainGroup && source == target->addr) {
+      for (const LampEntrance &entry : g_lampEnts)
+        if (entry.addr != target->addr && SamePlainApproach(*target, entry)) headRead.sharedApproach.push_back(entry.addr);
+    }
+  }
+}
+
+struct LampCandidate {
+  const LampEntrance *entrance;
+  float score;
+};
+
+// Return the matched entrance, or the close candidates if there is no clear winner.
+const LampEntrance *LampFaces(const Lamp &l, bool &other, std::vector<LampCandidate> &candidates) {
+  candidates.clear();
   const LampEntrance *best = nullptr;
-  float bestD = 1e9f, bestC = 1e9f;
+  float bestD = INFINITY, nextD = INFINITY, bestC = INFINITY;
   const LampPin *pin = l.pin >= 0 ? &LAMP_PINS[l.pin] : nullptr;
+  other = false;
   if (pin && pin->region < 0) return nullptr;
   for (const LampEntrance &e : g_lampEnts) {
-    float px = l.x - e.x, py = l.y - e.y, facing = l.dx * e.tx + l.dy * e.ty, c = std::hypot(l.x - e.cx, l.y - e.cy);
-    float d = std::hypot(px, py) + LAMP_TURN_M * (1.0f - facing);  // the nearer, and the more squarely faced
-    if ((e.cx - e.x) * e.tx + (e.cy - e.y) * e.ty <= 0) continue;  // a junction behind the node: it is the way out of that one
+    if ((e.cx - e.x) * e.tx + (e.cy - e.y) * e.ty <= 0) continue;
+    if (std::fabs(l.z - e.z) > LAMP_UP) continue;
+    const float c = std::hypot(l.x - e.cx, l.y - e.cy);
     if (pin) {
-      if (e.addr != (static_cast<uint32_t>(pin->region) | static_cast<uint32_t>(pin->index) << 16) || c >= bestC) continue;
-    } else {
-      float ahead = px * e.tx + py * e.ty, across = std::fabs(-px * e.ty + py * e.tx);
-      if (facing < LAMP_COS || ahead < -LAMP_BEHIND || ahead > LAMP_AHEAD || across > LAMP_ACROSS ||
-          std::fabs(l.z - e.z) > LAMP_UP || c > LAMP_CENTRE || d > bestD || (d == bestD && c >= bestC))
-        continue;
+      if (e.addr == (static_cast<uint32_t>(pin->region) | static_cast<uint32_t>(pin->index) << 16) && c < bestC) {
+        best = &e, bestC = c;
+      }
+      continue;
     }
-    best = &e, bestD = d, bestC = c;
+    const float px = l.headX - e.x, py = l.headY - e.y;
+    const float ahead = px * e.tx + py * e.ty, across = std::fabs(-px * e.ty + py * e.tx);
+    const float facing = l.dx * e.tx + l.dy * e.ty;
+    if (facing < LAMP_COS || ahead < -LAMP_BEHIND || ahead > LAMP_AHEAD || across > LAMP_ACROSS || c > LAMP_CENTRE) continue;
+    // A node can be an exit from one junction and an entrance into the next. A near-side
+    // candidate on that shared node does not claim a pole closer to the opposite junction.
+    if (ahead < 0 && std::any_of(g_lampEnts.begin(), g_lampEnts.end(), [&](const LampEntrance &shared) {
+          return shared.addr == e.addr && shared.tx * e.tx + shared.ty * e.ty < 0 &&
+                 std::hypot(l.x - shared.cx, l.y - shared.cy) < c - 2.0f;
+        })) continue;
+    // A parallel approach can still be beside or behind the lamp's face. For a near-side signal,
+    // check from farther back in the same lane so the driver can see it before reaching the pole.
+    const float eye = std::max(LAMP_QUEUE_M, LAMP_NEAR_VIEW_M - ahead);
+    const float vx = px + eye * e.tx, vy = py + eye * e.ty;
+    if (vx * l.dx + vy * l.dy < LAMP_VIEW_COS * std::hypot(vx, vy)) continue;
+
+    // At wide junctions, distance alone gives parallel stop lines nearly the same score.
+    const float d = std::hypot(px, py) + across + LAMP_TURN_M * (1.0f - facing);
+    auto candidate = std::find_if(candidates.begin(), candidates.end(), [&](const LampCandidate &c) { return c.entrance->addr == e.addr; });
+    if (candidate == candidates.end()) candidates.push_back({&e, d});
+    else if (d < candidate->score) *candidate = {&e, d};
+    if (!best || d < bestD) {
+      if (best && e.addr != best->addr) nextD = bestD;
+      best = &e, bestD = d, bestC = c;
+    } else if (e.addr != best->addr) {
+      nextD = std::min(d, nextD);
+    }
   }
-  other = false;
-  if (best)
-    for (const LampEntrance &e : g_lampEnts)
-      other = other || std::hypot(l.x - e.cx, l.y - e.cy) < bestC - 2.0f;
+  if (best && !pin && nextD - bestD < LAMP_MARGIN_M) {
+    std::erase_if(candidates, [bestD](const LampCandidate &c) { return c.score - bestD >= LAMP_MARGIN_M; });
+    for (const LampCandidate &candidate : candidates)
+      if (candidate.entrance != best && !SamePlainApproach(*best, *candidate.entrance)) return nullptr;
+  }
+  candidates.clear();
+  if (!best) return nullptr;
+  for (const LampEntrance &e : g_lampEnts)
+    other = other || (std::fabs(l.z - e.z) <= LAMP_UP && std::hypot(l.x - e.cx, l.y - e.cy) < bestC - 2.0f);
   return best;
 }
 
 void LampsStep(double now) {
   Lamps &L = g_lamps;
-  if (!L.on) return;
   if (now >= L.nextFind) {
     L.nextFind = now + LAMP_FIND;
     FindLamps(GET_ENTITY_COORDS(PLAYER_PED_ID(), TRUE));
+    L.seq = -1;  // the set of nearby lamps can change without a new lights read
   }
   if (L.seq == g_lampSeq) return;  // only on a new lights read (ten times a second)
   L.seq = g_lampSeq;
-  std::string list;
+  std::string list, reads;
   char buf[160];
+  L.candidateMarks.clear();
+  std::vector<LampCandidate> candidates;
   for (Lamp &l : L.list) {
     bool other = false;
-    const LampEntrance *e = LampFaces(l, other);
+    const LampEntrance *e = LampFaces(l, other, candidates);
     uint32_t addr = e ? e->addr : 0;
     if (addr != l.addr || other != l.other) {
       if (e && (l.pin >= 0 || other))
-        Log(std::string("lamp ") + LAMP_MODELS[l.model] + " at " + Num(l.x) + "," + Num(l.y) + " shows " + std::to_string(addr & 0xffff) + ":" +
+        Log(std::string("lamp ") + LAMP_MODELS[l.model].name + " at " + Num(l.x) + "," + Num(l.y) + " shows " + std::to_string(addr & 0xffff) + ":" +
             std::to_string(addr >> 16) + (l.pin >= 0 ? " (pinned)" : "") + (other ? ", another junction's centre nearer" : ""));
       l.addr = addr, l.other = other;
     }
     l.colour = e ? e->colour : LIGHT_NONE;
-    LampOverride(l, l.colour == LIGHT_RED ? 1 : l.colour == LIGHT_AMBER ? 2 : l.colour == LIGHT_GREEN ? 0 : -1);
-    snprintf(buf, sizeof(buf), "%s[%.1f,%.1f,\"%s\",%d,%d,%d,%d,%d,%d]", list.empty() ? "" : ",", l.x, l.y, LAMP_MODELS[l.model] + 13,  // (past "prop_traffic_")
+    if (L.on) LampOverride(l, l.colour == LIGHT_RED ? 1 : l.colour == LIGHT_AMBER ? 2 : l.colour == LIGHT_GREEN ? 0 : -1);
+    snprintf(buf, sizeof(buf), "%s[%.1f,%.1f,\"%s\",%d,%d,%d,%d,%d,%d", list.empty() ? "" : ",", l.x, l.y, LAMP_MODELS[l.model].name + 13,  // (past "prop_traffic_")
              e ? static_cast<int>(addr & 0xffff) : -1, e ? static_cast<int>(addr >> 16) : -1, l.colour, l.set, l.pin >= 0, l.other);
     list += buf;
+    if (!candidates.empty()) {
+      constexpr float r = 1.2f;
+      const P3 pole{l.x, l.y, l.z};
+      L.candidateMarks.push_back({{l.x + r, l.y, l.z}, {l.x, l.y + r, l.z}, {l.x - r, l.y, l.z}, {l.x, l.y - r, l.z}, {l.x + r, l.y, l.z}});
+      list += ",[";
+      bool first = true;
+      for (const LampCandidate &c : candidates) {
+        const LampEntrance &en = *c.entrance;
+        L.candidateMarks.push_back({pole, {en.x, en.y, en.z}});
+        snprintf(buf, sizeof(buf), "%s[%u,%u]", first ? "" : ",", en.addr & 0xffff, en.addr >> 16);
+        list += buf;
+        first = false;
+      }
+      list += "]";
+    }
+    list += "]";
+    l.heads.clear();
+    if (e && !L.on) ReadLampHeads(l, *e, now);
+    else l.headChecks = {};
+    if (!l.heads.empty()) {
+      const bool mismatch = std::any_of(l.heads.begin(), l.heads.end(), [](const LampHead &h) { return h.mismatch; });
+      snprintf(buf, sizeof(buf), "%s[%.2f,%.2f,%.2f,%u,%u,%d,%d,[", reads.empty() ? "" : ",",
+               l.x, l.y, l.z, addr & 0xffff, addr >> 16, l.colour, mismatch);
+      reads += buf;
+      bool first = true;
+      for (const LampHead &h : l.heads) {
+        snprintf(buf, sizeof(buf), "%s[%.2f,%.2f,%.2f,%d,%u,%u,%u,%u,%d,%d,%d,%.2f,%.2f", first ? "" : ",",
+                 h.pos.x, h.pos.y, h.pos.z, h.colour, h.source & 0xffff, h.source >> 16,
+                 h.target & 0xffff, h.target >> 16, h.expected, h.filter, h.mismatch, h.cx, h.cy);
+        reads += buf;
+        if (!h.sharedApproach.empty()) {
+          reads += ",[";
+          const char *sep = "";
+          for (uint32_t addr : h.sharedApproach) {
+            snprintf(buf, sizeof(buf), "%s[%u,%u]", sep, addr & 0xffff, addr >> 16);
+            reads += buf;
+            sep = ",";
+          }
+          reads += "]";
+        }
+        reads += "]";
+        first = false;
+      }
+      snprintf(buf, sizeof(buf), "],[%.4f,%.4f]]", l.dx, l.dy);
+      reads += buf;
+    }
   }
-  L.state = "\"lamps\":{\"on\":1,\"l\":[" + list + "]}";
+  L.state = "\"lamps\":{\"on\":" + std::to_string(L.on) + ",\"l\":[" + list + "],\"read\":[" + reads + "]}";
 }
 
-std::string LampsState() { return g_lamps.on ? g_lamps.state : "\"lamps\":{\"on\":0,\"l\":[]}"; }
+std::string LampsState() { return g_lamps.state; }
+
+int DrawLampCandidates(const DebugView &view, float lift, int budget) {
+  constexpr KindStyle style{'?', 255, 45, 230, 245, 0.22f, 1.0f, 0.6f, 0.35f};
+  int used = 0;
+  for (const auto &mark : g_lamps.candidateMarks) {
+    if (used >= budget) break;
+    used += DrawStrip(mark, style, style.width, style.lift + lift, view, budget - used);
+  }
+  return used;
+}
+
+// The inner box shows the read colour. White marks the head the driver uses, and cyan marks disagreement.
+void DrawLampHeads(const DebugView &view, double now) {
+  constexpr float r = 0.42f, front = 0.24f;
+  const bool active = g_plan.selectedLight && now - g_plan.t < PLAN_STALE;
+  for (const Lamp &l : g_lamps.list) {
+    if (std::hypot(l.x - view.x, l.y - view.y) > view.dist) continue;
+    for (const LampHead &h : l.heads) {
+      const int red = h.colour == LIGHT_GREEN ? 35 : 255;
+      const int green = h.colour == LIGHT_RED ? 35 : h.colour == LIGHT_AMBER ? 165 : 235;
+      const float x = h.pos.x - l.dx * front, y = h.pos.y - l.dy * front, z = h.pos.z;
+      auto box = [&](float size, int br, int bg, int bb) {
+        const float dx = -l.dy * size, dy = l.dx * size;
+        DRAW_LINE(x - dx, y - dy, z - size, x + dx, y + dy, z - size, br, bg, bb, 255);
+        DRAW_LINE(x - dx, y - dy, z + size, x + dx, y + dy, z + size, br, bg, bb, 255);
+        DRAW_LINE(x - dx, y - dy, z - size, x - dx, y - dy, z + size, br, bg, bb, 255);
+        DRAW_LINE(x + dx, y + dy, z - size, x + dx, y + dy, z + size, br, bg, bb, 255);
+      };
+      box(r, red, green, 45);
+      if (active && h.expected != LIGHT_NONE && h.filter == g_plan.lightFilter &&
+          std::hypot(h.cx - g_plan.lightX, h.cy - g_plan.lightY) < 0.2f &&
+          (h.target == g_plan.selectedLight ||
+           std::find(h.sharedApproach.begin(), h.sharedApproach.end(), g_plan.selectedLight) != h.sharedApproach.end()))
+        box(r + 0.18f, 255, 255, 255);
+      if (h.mismatch) {
+        const float dx = -l.dy * r, dy = l.dx * r;
+        DRAW_LINE(x - dx, y - dy, z - r, x + dx, y + dy, z + r, 40, 230, 255, 255);
+        DRAW_LINE(x - dx, y - dy, z + r, x + dx, y + dy, z - r, 40, 230, 255, 255);
+      }
+    }
+  }
+}
 
 std::string WeatherName(Hash h) {
   static const char *NAMES[] = {"EXTRASUNNY", "CLEAR", "CLOUDS", "SMOG", "FOGGY", "OVERCAST", "RAIN", "THUNDER", "CLEARING", "NEUTRAL",
@@ -5975,6 +6322,15 @@ void HandleMessage(const Message &m, double now) {
     g_hud.limitKph = static_cast<float>(MsgNum(m, "limit", 0.0));
     g_hud.metric = MsgBool(m, "metric");
     g_hud.engaged = MsgBool(m, "engaged");
+    auto line = [&](const char *key) {
+      std::string text = MsgStr(m, key).substr(0, 48);
+      std::erase(text, '~');
+      return text;
+    };
+    g_hud.action = line("action");
+    g_hud.activity = line("activity");
+    g_hud.rules = line("rules");
+    g_hud.traffic = line("traffic");
     g_hud.t = now;
   } else if (type == "event") {
     // {"type": "event", "sound": a name, "text": ..., "secs": s}, either left out
@@ -5998,9 +6354,13 @@ void HandleMessage(const Message &m, double now) {
   } else if (type == "lamps") {
     // {"type": "lamps", "on": 0|1}: the lamps' colour fix (LampsStep) off, every lamp then the game's own again, or on
     bool on = MsgBool(m, "on", true);
-    if (!on) LampsReset();
-    if (on != g_lamps.on) Log(std::string("lamps: ") + (on ? "on" : "off"));
-    g_lamps.on = on;
+    if (on != g_lamps.on) {
+      if (!on)
+        for (Lamp &l : g_lamps.list) LampOverride(l, -1);
+      g_lamps.on = on;
+      g_lamps.seq = -1;
+      Log(std::string("lamps: ") + (on ? "on" : "off"));
+    }
   } else if (type == "camera") {
     g_camPitch = static_cast<float>(MsgNum(m, "pitch", g_camPitch));
     g_camYaw = static_cast<float>(MsgNum(m, "yaw", g_camYaw));
@@ -6167,6 +6527,12 @@ void HandleMessage(const Message &m, double now) {
       if (OnGround('V', p.z, z)) p.z = z;
       g_plan.way.push_back(p);
     }
+    const double region = MsgNum(m, "lightRegion", -1), index = MsgNum(m, "lightIndex", -1);
+    g_plan.selectedLight = region >= 0 && region < LIGHT_REGIONS && index >= 0 && index < 65536
+        ? static_cast<uint32_t>(region) | static_cast<uint32_t>(index) << 16 : 0;
+    g_plan.lightX = static_cast<float>(MsgNum(m, "lightX"));
+    g_plan.lightY = static_cast<float>(MsgNum(m, "lightY"));
+    g_plan.lightFilter = MsgBool(m, "lightFilter");
     g_plan.t = now;
   } else if (type == "debugGeo") {
     if (!g_debug.on) return;
