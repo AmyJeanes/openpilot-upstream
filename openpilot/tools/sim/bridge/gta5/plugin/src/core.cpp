@@ -1314,12 +1314,20 @@ void ApplyControls(float dt, double now) {
     }
     return;
   }
-  bool live = g_ctl.active && now - g_ctl.t < 0.3;
+  // A command older than CTL_LIVE_S: the bridge or the map driver held up a moment. Going forwards it is kept to until
+  // CTL_HOLD_S (stale): the last curvature steered, its acceleration no more than 0 and the throttle no higher than it
+  // was, the summed errors left as they are. Past that, or while backing, the controls are let go; the summed errors
+  // are kept over a lapse shorter than CTL_RESET_S, so the car takes up again as it was
+  constexpr double CTL_LIVE_S = 0.3, CTL_HOLD_S = 0.5, CTL_RESET_S = 2.0;
+  double age = now - g_ctl.t;
+  bool stale = g_ctl.active && age >= CTL_LIVE_S && age < CTL_HOLD_S && g_ctl.reverse <= 0 && g_ctl.gear > 0;
+  bool live = g_ctl.active && (age < CTL_LIVE_S || stale);
   if (!live) {
     if (g_ctl.wasLive) ReleaseControls();
     g_ctl.wasLive = false;
     g_curvGain.applied.clear();
-    g_ctl.latI = g_ctl.lonI = g_ctl.drive = g_ctl.climbUp = g_ctl.climbStood = 0;
+    if (!g_ctl.active || age >= CTL_RESET_S) g_ctl.latI = g_ctl.lonI = g_ctl.climbUp = 0;
+    g_ctl.drive = g_ctl.climbStood = 0;
     g_ctl.braking = g_ctl.climbCap = false;
     g_ctl.steerOut = g_ctl.throttleOut = g_ctl.brakeOut = 0;
     return;
@@ -1333,7 +1341,7 @@ void ApplyControls(float dt, double now) {
   float yawTarget = g_ctl.curvature * v;
   UpdateCurvGain(dt, now);
   float gain = g_curvGain.At(speed);
-  g_ctl.latI = std::clamp(g_ctl.latI + g_cfg.latKi * (yawTarget - g_m.yawRate) / (gain * v) * dt, -0.05f, 0.05f);
+  if (!stale) g_ctl.latI = std::clamp(g_ctl.latI + g_cfg.latKi * (yawTarget - g_m.yawRate) / (gain * v) * dt, -0.05f, 0.05f);
   if (speed < 3.0f) g_ctl.latI *= std::max(0.0f, 1.0f - dt);
   float steer = std::clamp(g_ctl.curvature / gain + g_ctl.latI + 0.15f * g_user.steer, -0.3f, 0.3f);
   g_curvGain.applied.emplace_back(now, steer);
@@ -1344,7 +1352,7 @@ void ApplyControls(float dt, double now) {
   SET_VEHICLE_STEER_BIAS(g_veh.handle, steer);
 
   // longitudinal, as the Slow Roads bridge: requested acceleration plus a bounded integral on the measured one
-  float accel = g_ctl.accel;
+  float accel = stale ? std::min(g_ctl.accel, 0.0f) : g_ctl.accel;
   auto pedals = [&](float throttle, float brake, float throttleMean, float brakeMean, bool lights) {
     SET_CONTROL_VALUE_NEXT_FRAME(0, INPUT_VEH_ACCELERATE, throttle);
     SET_CONTROL_VALUE_NEXT_FRAME(0, INPUT_VEH_BRAKE, brake);
@@ -1435,7 +1443,7 @@ void ApplyControls(float dt, double now) {
   bool stopped = std::fabs(speed) < 0.3f;
   if (stopped && accel <= 0) {
     g_ctl.lonI = 0;  // holding at a stop can't decelerate further; integrating that would block pulling away
-  } else {
+  } else if (!stale) {
     // upward the integral may reach full throttle: at speed the game's drive falls well short of the flat throttle table.
     // Downward it may cancel the slope term too, up or down: up steep climbs the car drives harder than table plus slope
     // term, and down steep descents it brakes less than asked (held at -1.5 there it ran 0.8 m/s over the speed asked).
@@ -1521,6 +1529,7 @@ void ApplyControls(float dt, double now) {
   float from = speed < 3.0f ? std::max(g_ctl.drive, std::max(grade, 0.0f) + g_cfg.coastAccel) : g_ctl.drive;
   float drive = hold || hard ? 0.0f : std::min(u - coast, from + DRIVE_RISE * dt);
   if (grip) drive = std::min(drive, GRIP_DRIVE);
+  if (stale) drive = std::min(drive, g_ctl.drive);
   g_ctl.climbCap = false;
   if (!hold && !hard && !g_user.gas && g_ctl.gradeF > CLIMB_GRADE) {
     float most = DriveFor(climbCeiling());
